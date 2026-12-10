@@ -7,7 +7,6 @@ import type {
   MineRevealResult,
   MineTaskChoice,
   MineTile,
-  PathCoord,
   Player,
   TaskCard,
   TaskEventData,
@@ -17,29 +16,31 @@ import type {
 import { MineBombChoiceModal } from '../components/modals/MineBombChoiceModal';
 import { ThemeTags } from '../components/ThemeTags';
 import { TaskDirectionTags } from '../components/TaskDirectionTags';
-import { OnlineBoardView } from '../components/views/OnlineBoardView';
-import { CardModeView } from '../components/views/CardModeView';
-import { MineModeView } from '../components/views/MineModeView';
-import { PoseModeView } from '../components/views/PoseModeView';
-import { RouletteModeView } from '../components/views/RouletteModeView';
-import { BingoModeView } from '../components/views/BingoModeView';
-import { QuizModeView } from '../components/views/QuizModeView';
-import { MemoryModeView } from '../components/views/MemoryModeView';
-import { TimedModeView } from '../components/views/TimedModeView';
-import { StoryModeView } from '../components/views/StoryModeView';
-import { SurvivalModeView } from '../components/views/SurvivalModeView';
-import { TerritoryModeView } from '../components/views/TerritoryModeView';
-import { AuctionModeView } from '../components/views/AuctionModeView';
-import { GridChessModeView } from '../components/views/GridChessModeView';
-import { TruthDareModeView } from '../components/views/TruthDareModeView';
-import { GambleModeView } from '../components/views/GambleModeView';
-import { EdgeModeView } from '../components/views/EdgeModeView';
-import { RoleplayModeView } from '../components/views/RoleplayModeView';
-import { JubenshaModeView } from '../components/views/JubenshaModeView';
-import { SudokuModeView } from '../components/views/SudokuModeView';
-import { GoModeView } from '../components/views/GoModeView';
-import { BluffDiceModeView } from '../components/views/BluffDiceModeView';
-import { JungleModeView } from '../components/views/JungleModeView';
+import {
+  OnlineBoardView,
+  CardModeView,
+  MineModeView,
+  PoseModeView,
+  RouletteModeView,
+  BingoModeView,
+  QuizModeView,
+  MemoryModeView,
+  TimedModeView,
+  StoryModeView,
+  SurvivalModeView,
+  TerritoryModeView,
+  AuctionModeView,
+  GridChessModeView,
+  TruthDareModeView,
+  GambleModeView,
+  EdgeModeView,
+  RoleplayModeView,
+  JubenshaModeView,
+  SudokuModeView,
+  GoModeView,
+  BluffDiceModeView,
+  JungleModeView,
+} from '../lazyViews';
 
 import type { RoomAction, RoomSnapshot, Role, Seat } from '../rules/types';
 import { cardForReward, extractCard } from '../rules/cards';
@@ -47,7 +48,7 @@ import { buildMergedTheme, buildOnlinePlayers, MERGED_THEME_ID, PLAYER_NAME } fr
 import { mergePools, picksToPool } from '../rules/lobby';
 import { ALL_THEME_MODES, MODE_LABEL, MODE_REGISTRY, THEME_FREE_MODES, themeModeOfGame, turnKeyOfMode } from '../rules/registry';
 import { createRoom } from '../rules/room';
-import { ModeRuntimeProvider } from '../rules/ModeRuntime';
+import { ModeRuntimeContext } from '../rules/ModeRuntime';
 import {
   BINGO_BOARD_SIZE,
   generateBingoBoard,
@@ -57,10 +58,11 @@ import {
   revealMineBoard,
   generateSpiralPath
 } from '../utils/gameLogic';
-import { completeBingoCellOnBoard, createMineTaskEvent, isThemeAllowed, resolveBoardTile } from '../rules/modeRules';
+import { completeBingoCellOnBoard, createMineTaskEvent, isThemeAllowed, recommendedStartTheme } from '../rules/modeRules';
 import { displayQueuedTask, formatTaskInstruction, resolveTaskRule } from '../rules/taskRules';
 import { taskKeyOf } from '../utils/freshPick';
 import { loadRoomSnapshot, useSharedRoom } from './useSharedRoom';
+import type { BoardRoll } from '../rules/boardRoll';
 import type { TransportKind } from './transport';
 
 export interface OnlineStageProps {
@@ -121,13 +123,20 @@ function CardGate(props: {
   mySeat: Seat;
   players: Player[];
   dispatch: (action: RoomAction) => void;
-  dismissedUpTo: number;
+  dismissedCardId: number;
   onDismiss: (id: number) => void;
   peerGone: boolean;
 }) {
   const card = props.snap.cards[0];
   if (!card) return null;
-  if (card.id <= props.dismissedUpTo) return null;
+  if (card.id === props.dismissedCardId) {
+    return (
+      <button type="button" onClick={() => props.onDismiss(0)}
+        className="fixed bottom-[max(1rem,env(safe-area-inset-bottom))] left-1/2 z-[139] -translate-x-1/2 rounded-full bg-white px-5 py-3 text-sm font-bold text-black shadow-lg">
+        查看待处理任务（{props.snap.cards.length}）
+      </button>
+    );
+  }
   return <CardGateBody key={card.id} card={card} {...props} />;
 }
 
@@ -145,7 +154,7 @@ function CardGateBody({
   mySeat: Seat;
   players: Player[];
   dispatch: (action: RoomAction) => void;
-  dismissedUpTo: number;
+  dismissedCardId: number;
   onDismiss: (id: number) => void;
   peerGone: boolean;
 }) {
@@ -215,7 +224,7 @@ function CardGateBody({
    * 例外：对方已经不在房间时没人会确认，这时必须真正出队，否则永远卡住。
    */
   const dismissLocal = () => {
-    onDismiss(snap.cardSeq);
+    onDismiss(card.id);
     // 对方已经退出：没人会确认这张卡，本地收起的同时必须真正出队
     if (peerGone) forceClose();
   };
@@ -466,36 +475,34 @@ export function OnlineStage(props: OnlineStageProps) {
       ];
       return {
         ...restored,
-        draftPools,
-        cardPool: restored.lobbyLocked ? mergePools(draftPools[0], draftPools[1]) : []
+        draftPools: restored.draftPools.some(pool => pool.length) ? restored.draftPools : draftPools,
+        lobbyLocked: restored.lobbyLocked || THEME_FREE_MODES.has(mode),
+        cardPool: restored.cardPool.length ? restored.cardPool :
+          restored.lobbyLocked && !THEME_FREE_MODES.has(mode) ? mergePools(draftPools[0], draftPools[1]) : []
       };
     }
-    return createRoom(mode, roles, hostSeat, hostSeat);
+    const initial = createRoom(mode, roles, hostSeat, hostSeat);
+    return THEME_FREE_MODES.has(mode) ? { ...initial, lobbyLocked: true } : initial;
   }, [mode, roles, hostSeat, roomId, themes]);
   const shared = useSharedRoom({ roomId, mySeat, hostSeat, kind, enabled: true, createInitial, onConflict });
   const snap = shared.snapshot;
   const dispatch = shared.dispatch;
   const announce = shared.announce;
+  const cardPool = snap?.cardPool;
+  const picks = snap?.picks;
   const resolvedCardPool = useMemo(() => {
-    if (!snap) return [];
-    if (snap.cardPool.length > 0) return snap.cardPool;
-    const first = picksToPool(themes, snap.picks[0].themeIds);
-    const second = picksToPool(themes, snap.picks[1].themeIds);
+    if (cardPool?.length) return cardPool;
+    if (!picks || THEME_FREE_MODES.has(mode)) return [];
+    const first = picksToPool(themes, picks[0].themeIds);
+    const second = picksToPool(themes, picks[1].themeIds);
     return mergePools(first, second);
-  }, [snap, themes]);
+  }, [cardPool, picks, mode, themes]);
 
   const [selected, setSelected] = useState<string[]>([]);
   const [waitSeconds, setWaitSeconds] = useState(0);
-  // 本机点空白收起的那批卡：只影响自己这台设备的显示，不同步给对方。
-  // 卡片仍然留在队列里，等确认（ackCard）时才会真正出队并同步两端。
-  // 记「已发号到多少」而不是单个 id：队列里排队的卡本来就看不到卡面，
-  // 一起收起来才能真的让本机继续玩；新抽到的卡（id 更大）仍会正常弹出。
-  const [dismissedUpTo, setDismissedUpTo] = useState(0);
-  useEffect(() => {
-    // 换房间后 cardSeq 会从头开始，旧的收起阈值会把新卡一起藏掉
-    setDismissedUpTo(0);
-  }, [roomId]);
-  const pendingCount = (snap?.cards ?? []).filter(card => card.id > dismissedUpTo).length;
+  const [dismissedCardId, setDismissedCardId] = useState(0);
+  useEffect(() => setDismissedCardId(0), [roomId, snap?.roomSessionId]);
+  const pendingCount = snap?.cards.length ?? 0;
   // 对方「来过又消失」才算离开：刚进房时 Presence 只有自己，
   // 直接看 length 会把正常的点空白误判成逃生，顺带把对方的卡也关了。
   const [everHadPeer, setEverHadPeer] = useState(false);
@@ -531,6 +538,7 @@ export function OnlineStage(props: OnlineStageProps) {
     return themes.filter(theme => isThemeAllowed(theme, roles[mySeat], themeMode) && theme.tasks.length > 0);
   }, [themes, mode, roles, mySeat]);
   const myPool = useMemo(() => picksToPool(selectableThemes, selected), [selectableThemes, selected]);
+  const recommendedThemeId = recommendedStartTheme(selectableThemes)?.id;
   const myLocked = Boolean(snap?.picks[mySeat]?.locked);
   const [lockPending, setLockPending] = useState(false);
   const lockTries = useRef(0);
@@ -564,33 +572,34 @@ export function OnlineStage(props: OnlineStageProps) {
   }, [lockPending, myLocked, selected, myPool, dispatch, mySeat, announce]);
 
   useEffect(() => {
-    if (snap) setSelected(snap.picks[mySeat].themeIds);
-    // 只在对方的锁定动作变化时同步，避免覆盖本机的多选
+    if (!snap) return;
+    const pick = snap.picks[mySeat];
+    setSelected(pick.themeIds.length || !recommendedThemeId ? pick.themeIds : [recommendedThemeId]);
+    // 只在进入新会话或确认锁定时初始化，避免覆盖本机的手动勾选。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [snap?.picks[mySeat].locked, mySeat]);
+  }, [snap?.roomSessionId, snap?.picks[mySeat].locked, mySeat, recommendedThemeId]);
 
   // 权威端生成一次棋盘类共享数据，两台设备看到同一份
   useEffect(() => {
-    if (!isHost || !snap || shared.status !== 'playing') return;
+    if (!isHost || !snap?.lobbyLocked || shared.status !== 'playing') return;
     const data = snap.data;
-    if (data['stage.boardMap'] === undefined) shared.runtime.patch('stage.boardMap', generateBoardMap());
-    if (data['stage.pathCoords'] === undefined) shared.runtime.patch('stage.pathCoords', generateSpiralPath());
-    if (data['stage.mineBoard'] === undefined) shared.runtime.patch('stage.mineBoard', generateMineBoard());
-    if (snap.lobbyLocked && data['stage.bingoBoard'] === undefined) {
+    if (mode === 'board' && data['stage.boardMap'] === undefined) shared.runtime.patch('stage.boardMap', generateBoardMap());
+    if (mode === 'mine' && data['stage.mineBoard'] === undefined) shared.runtime.patch('stage.mineBoard', generateMineBoard());
+    if (mode === 'bingo' && data['stage.bingoBoard'] === undefined) {
       const tasks: TaskCard[] = resolvedCardPool.map(card => ({
         text: card.task,
         executor: card.executor ?? 'both',
-        moveDelta: 0
+        moveDelta: card.moveDelta ?? 0
       }));
       shared.runtime.patch('stage.bingoBoard', generateBingoBoard([{ themeId: MERGED_THEME_ID, tasks }], BINGO_BOARD_SIZE));
     }
-  }, [isHost, snap, shared.status, shared.runtime, resolvedCardPool]);
+  }, [mode, isHost, snap, shared.status, shared.runtime, resolvedCardPool]);
 
   const onlineThemes = useMemo<Theme[]>(() => {
     const tasks: TaskCard[] = resolvedCardPool.map(card => ({
       text: card.task,
       executor: card.executor ?? 'both',
-      moveDelta: 0
+      moveDelta: card.moveDelta ?? 0
     }));
     return [buildMergedTheme(tasks, ALL_THEME_MODES), ...themes];
   }, [resolvedCardPool, themes]);
@@ -604,11 +613,9 @@ export function OnlineStage(props: OnlineStageProps) {
   const data = snap?.data ?? {};
   const poseImage = data['stage.poseImage'] as string | undefined;
   const boardMap = (data['stage.boardMap'] as TileType[] | undefined) ?? [];
-  const pathCoords = (data['stage.pathCoords'] as PathCoord[] | undefined) ?? [];
-  const mineBoard = useMemo(
-    () => hydrateMineBoard((snap?.data['stage.mineBoard'] as MineTile[] | undefined) ?? []),
-    [snap?.data]
-  );
+  const pathCoords = useMemo(() => mode === 'board' ? generateSpiralPath() : [], [mode]);
+  const mineTiles = data['stage.mineBoard'] as MineTile[] | undefined;
+  const mineBoard = useMemo(() => mineTiles ? hydrateMineBoard(mineTiles) : [], [mineTiles]);
   const mineEvent = data['stage.mineEvent'] as { id: number; seat: Seat; type: MineTile['type']; completed: boolean } | null | undefined;
   const mineProgress = (data['stage.mineProgress'] as [number, number] | undefined) ?? [0, 0];
   const bingoBoard = data['stage.bingoBoard'] as BingoBoard | undefined;
@@ -655,6 +662,17 @@ export function OnlineStage(props: OnlineStageProps) {
     else dispatch({ type: 'mineFinishEvent', seat: mySeat, eventId: mineEvent.id });
   }, [dispatch, drawnTasks, enqueue, isHost, mineEvent, mySeat, onlineThemes, players, snap]);
 
+  if (shared.status === 'error') {
+    return (
+      <div className="mobile-game-screen fixed inset-0 z-50 flex flex-col items-center justify-center gap-4 bg-black px-6 text-center">
+        <WifiOff size={32} className="text-[#FF453A]" />
+        <div className="text-base font-bold text-white">连接失败</div>
+        <div className="text-xs text-[#FF7A96]">{shared.error}</div>
+        <button type="button" onClick={onExit} className="ios-btn rounded-full bg-white px-5 py-2 text-xs font-bold text-black">退出房间</button>
+      </div>
+    );
+  }
+
   if (!snap || shared.status === 'connecting' || shared.status === 'idle') {
     return (
       <div className="mobile-game-screen fixed inset-0 z-50 flex flex-col items-center justify-center gap-4 bg-black px-6 text-center">
@@ -673,17 +691,6 @@ export function OnlineStage(props: OnlineStageProps) {
           </button>
         )}
         <button type="button" onClick={onExit} className="ios-btn text-xs text-gray-500">退出房间</button>
-      </div>
-    );
-  }
-
-  if (shared.status === 'error') {
-    return (
-      <div className="mobile-game-screen fixed inset-0 z-50 flex flex-col items-center justify-center gap-4 bg-black px-6 text-center">
-        <WifiOff size={32} className="text-[#FF453A]" />
-        <div className="text-base font-bold text-white">连接失败</div>
-        <div className="text-xs text-[#FF7A96]">{shared.error}</div>
-        <button type="button" onClick={onExit} className="ios-btn rounded-full bg-white px-5 py-2 text-xs font-bold text-black">退出房间</button>
       </div>
     );
   }
@@ -846,6 +853,12 @@ export function OnlineStage(props: OnlineStageProps) {
               >
                 修改我的选择
               </button>
+              {!shared.presence.includes(other(mySeat)) && myPool.length > 0 && (
+                <button type="button" className="ios-btn ml-2 rounded-full bg-white px-4 py-2 text-[11px] font-bold text-black"
+                  onClick={() => dispatch({ type: 'forceLobby', seat: mySeat, pool: myPool, themeIds: selected })}>
+                  用我的卡包先开局
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -874,8 +887,9 @@ export function OnlineStage(props: OnlineStageProps) {
             </div>
             <button
               type="button"
-              onClick={() => dispatch({ type: 'forceLobby', seat: mySeat, pool: myPool.length ? myPool : resolvedCardPool })}
-              className="ios-btn mt-2 h-7 w-full text-[10px] font-bold text-gray-500"
+              disabled={myPool.length === 0 || shared.presence.includes(other(mySeat))}
+              onClick={() => dispatch({ type: 'forceLobby', seat: mySeat, pool: myPool, themeIds: selected })}
+              className="ios-btn mt-2 h-7 w-full text-[10px] font-bold text-gray-500 disabled:opacity-40"
             >
               对方未上线？直接用当前卡包开局
             </button>
@@ -888,7 +902,7 @@ export function OnlineStage(props: OnlineStageProps) {
   const endTurn = () => dispatch({ type: 'endTurn', seat: mySeat, expectedTurn: snap.turn });
   const onBack = onExit;
   const onDrawTask = (excludeKeys: readonly string[] = []) =>
-    poolTask({ ...snap, cardPool: resolvedCardPool }, mySeat, other(mySeat), '抽到一张任务卡', [...drawnTasks, ...excludeKeys]);
+    poolTask({ ...snap, cardPool: resolvedCardPool }, mySeat, other(mySeat), '抽到一张任务卡', excludeKeys);
   const onTaskTrigger = (task: TaskEventData) => enqueue(task);
   // 扫雷炸弹：事件由房主写进共享状态，两端同时看到，且只有对方能指定。
   const onBombTrigger = () => undefined;
@@ -900,8 +914,6 @@ export function OnlineStage(props: OnlineStageProps) {
     else dispatch({ type: 'mineFinishEvent', seat: mySeat, eventId: mineEvent.id });
   };
   const onPoseTrigger = (src: string) => patch('stage.poseImage', src);
-  const onCheckTile = (landingStep: number, turnSeat: Seat): TaskEventData | 'win' | null =>
-    resolveBoardTile({ landingStep, players, themes: onlineThemes, turn: turnSeat, boardMap, usedTasks: drawnTasks });
   const onRevealTile = (index: number): MineRevealResult | null => {
     const predicted = revealMineBoard(mineBoard, index, currentTurn === 1 ? 1 : 0);
     if (!predicted) return null;
@@ -923,7 +935,6 @@ export function OnlineStage(props: OnlineStageProps) {
   };
   // restart 会清空玩法局部状态，房主 effect 随即重生成 Bingo 棋盘
   const onRestart = () => {
-    patch('cards.drawn', []);
     dispatch({ type: 'restart', seat: mySeat });
   };
 
@@ -934,17 +945,18 @@ export function OnlineStage(props: OnlineStageProps) {
     switch (mode) {
       case 'board': {
         if (pathCoords.length === 0 || boardMap.length === 0) return <StagePreparing />;
+        const roll = (data['OnlineBoard.roll'] as BoardRoll | undefined) ?? null;
         return (
           <OnlineBoardView
             players={players}
             boardMap={boardMap}
             pathCoords={pathCoords}
             mySeat={mySeat}
-            isAuthority={isHost}
             currentTurn={currentTurn}
             pendingCards={pendingCount}
-            onCheckTile={onCheckTile}
-            onTaskTrigger={onTaskTrigger}
+            roll={roll}
+            winner={(data['OnlineBoard.winner'] as number | undefined) ?? null}
+            onRoll={() => dispatch({ type: 'boardRoll', seat: mySeat, expectedRoll: roll?.token ?? 0, runId: snap.dataResetSeq ?? 0 })}
             onBack={onBack}
           />
         );
@@ -1001,10 +1013,10 @@ export function OnlineStage(props: OnlineStageProps) {
   };
 
   return (
-    <ModeRuntimeProvider value={shared.runtime}>
+    <ModeRuntimeContext.Provider value={shared.runtime}>
       <div className="mobile-game-screen fixed inset-0 z-50 flex flex-col bg-black">
         {header}
-        <div className="relative flex-1 overflow-hidden">
+        <div key={`${snap.roomSessionId}:${snap.dataResetSeq}`} className="relative flex-1 overflow-hidden">
           {renderMode()}
         </div>
         {poseImage && (
@@ -1034,11 +1046,11 @@ export function OnlineStage(props: OnlineStageProps) {
           mySeat={mySeat}
           players={players}
           dispatch={dispatch}
-          dismissedUpTo={dismissedUpTo}
-          onDismiss={setDismissedUpTo}
+          dismissedCardId={dismissedCardId}
+          onDismiss={setDismissedCardId}
           peerGone={peerGone}
         />
       </div>
-    </ModeRuntimeProvider>
+    </ModeRuntimeContext.Provider>
   );
 }

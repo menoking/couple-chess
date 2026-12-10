@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { decideHost, type RoomPresence } from './rooms';
+import { decideHost, roomHasSeat, type RoomPresence } from './rooms';
 
 const peer = (deviceId: string, role: RoomPresence['role'], at: number): RoomPresence => ({
   deviceId,
@@ -9,6 +9,12 @@ const peer = (deviceId: string, role: RoomPresence['role'], at: number): RoomPre
 });
 
 describe('room host election', () => {
+  it('keeps settled players seated and admits only two simultaneous arrivals', () => {
+    expect(roomHasSeat([peer('host', 'host', 8), peer('guest', 'guest', 10)], 'late', 1)).toBe(false);
+    const arrivals = [peer('c', 'peer', 4), peer('b', 'peer', 4), peer('a', 'peer', 4)];
+    expect(arrivals.filter(item => roomHasSeat(arrivals, item.deviceId, item.at)).map(item => item.deviceId)).toEqual(['b', 'a']);
+  });
+
   it('keeps an existing host authoritative', () => {
     expect(decideHost([peer('host', 'host', 1), peer('guest', 'peer', 2)], 'guest', 2)).toBe(false);
   });

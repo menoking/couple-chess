@@ -42,6 +42,8 @@ export function TaskCardModal({
   const [isFlipped, setIsFlipped] = useState(false);
   const [visibleTaskData, setVisibleTaskData] = useState<TaskEventData | null>(null);
   const [dismissedIdentity, setDismissedIdentity] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const frontRef = useRef<HTMLButtonElement>(null);
   const taskDataRef = useRef(taskData);
   taskDataRef.current = taskData;
   const taskIdentity = cardKey === undefined
@@ -67,14 +69,19 @@ export function TaskCardModal({
 
   const isDismissed = !!onClose && !!taskIdentity && dismissedIdentity === taskIdentity;
 
+  const visible = isOpen && !!visibleTaskData && !isDismissed;
   useEffect(() => {
-    if (!isOpen || !visibleTaskData || isDismissed) return;
+    const dialog = dialogRef.current;
+    if (!visible || !dialog) return;
+    dialog.showModal();
+    frontRef.current?.focus({ preventScroll: true });
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     return () => {
+      dialog.close();
       document.body.style.overflow = previousOverflow;
     };
-  }, [isOpen, visibleTaskData, isDismissed]);
+  }, [visible]);
 
   const handleDismiss = () => {
     if (!onClose || !taskIdentity) return;
@@ -145,7 +152,9 @@ export function TaskCardModal({
   );
 
   return (
-    <div className="fixed inset-0 z-[110] flex items-center justify-center overflow-y-auto px-4 py-[max(0.5rem,env(safe-area-inset-top))]">
+    <dialog ref={dialogRef} aria-label={visibleTaskData.title}
+      onCancel={event => { event.preventDefault(); if (onClose) handleDismiss(); }}
+      className="fixed inset-0 m-0 h-full max-h-none w-full max-w-none items-center justify-center overflow-y-auto border-0 bg-transparent px-4 py-[max(0.5rem,env(safe-area-inset-top))] text-inherit open:flex">
       {onClose ? (
         <button
           type="button"
@@ -173,7 +182,8 @@ export function TaskCardModal({
 
         <div className="mobile-task-modal-card relative w-full max-h-full perspective-1000 task-card-pop">
         <div className={`flip-card-inner ${isFlipped ? 'flipped' : ''}`}>
-          <div
+          <button type="button" ref={frontRef} disabled={isFlipped} aria-hidden={isFlipped}
+            aria-label="翻开任务卡"
             className="flip-card-front bg-[#1C1C1E] border border-white/10 p-6 flex flex-col items-center justify-center shadow-2xl cursor-pointer"
             onClick={() => setIsFlipped(true)}
           >
@@ -187,9 +197,9 @@ export function TaskCardModal({
               点击翻转查看任务
             </p>
             {assignmentStrip}
-          </div>
+          </button>
 
-          <div className="flip-card-back overflow-y-auto bg-[#1C1C1E] border border-white/10 p-[clamp(0.75rem,3dvh,1.5rem)] shadow-2xl">
+          <div aria-hidden={!isFlipped} className="flip-card-back overflow-y-auto bg-[#1C1C1E] border border-white/10 p-[clamp(0.75rem,3dvh,1.5rem)] shadow-2xl">
             <div className="flex-1 flex flex-col items-center justify-center w-full">
               <div className={visibleTaskData.color}>
                 {iconMap[visibleTaskData.icon] || iconMap.favorite}
@@ -225,12 +235,14 @@ export function TaskCardModal({
               <div className="w-full flex gap-3 mt-auto">
                 <button
                   className="flex-1 min-h-10 rounded-full bg-[#3A3A3C] text-[#FF453A] font-bold text-xs ios-btn border border-transparent hover:border-[#FF453A]/30"
+                  disabled={!isFlipped}
                   onClick={onReject}
                 >
                   {rejectLabel}
                 </button>
                 <button
                   className="flex-1 min-h-10 rounded-full bg-white text-black font-bold text-xs ios-btn shadow-lg"
+                  disabled={!isFlipped}
                   onClick={onAccept}
                 >
                   接受任务
@@ -241,6 +253,6 @@ export function TaskCardModal({
         </div>
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }

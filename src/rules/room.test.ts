@@ -23,6 +23,46 @@ function readyCard(
 }
 
 describe('room card reducer', () => {
+  it('settles a board card at the finish and synchronizes both turn fields otherwise', () => {
+    const base = { ...createRoom('board', ['male', 'female'], 0), data: { 'stage.steps': [0, 45], 'OnlineBoard.turn': 1 } };
+    const card = readyCard(base, { moveDelta: 3, continuation: { kind: 'endTurn' } });
+    const action = { type: 'ackCard', seat: 1, cardId: card.cards[0].id } as const;
+    expect(reduceRoom(card, { ...action, outcome: 'accept' }).data['OnlineBoard.winner']).toBe(1);
+    expect(reduceRoom(card, { ...action, outcome: 'skip' })).toMatchObject({ turn: 0, data: { 'OnlineBoard.turn': 0 } });
+  });
+
+  it('accepts an initial runId and the mode’s first state in the same batch', () => {
+    const base = createRoom('quiz', ['male', 'female'], 0);
+    const ready = reduceRoom(base, { type: 'patchBatch', seat: 0, baseSeq: 0, entries: [
+      { key: 'QuizModeView.runId', value: 0 },
+      { key: 'QuizModeView.round', value: 0 }
+    ] });
+    expect(ready.data).toMatchObject({ 'QuizModeView.runId': 0, 'QuizModeView.round': 0 });
+    expect(ready.dataResetSeq).toBe(0);
+    const restarted = reduceRoom(ready, { type: 'patch', seat: 0, key: 'QuizModeView.runId', value: 1, baseSeq: ready.seq });
+    expect(restarted.data).toEqual({ 'QuizModeView.runId': 1 });
+    expect(restarted.dataResetSeq).toBe(restarted.seq);
+  });
+
+  it('reveals matching quiz submissions and scores the round exactly once', () => {
+    const base = createRoom('quiz', ['male', 'female'], 0);
+    const answer = { type: 'sealSubmit', scope: 'QuizModeView', round: 0, value: 1 } as const;
+    const first = reduceRoom(base, { ...answer, seat: 1 });
+    expect(reduceRoom(first, { ...answer, seat: 1, value: 0 })).toBe(first);
+    expect(viewFor(first, 0).data['QuizModeView.sealed@s1']).toBeUndefined();
+    const reveal = reduceRoom(first, { ...answer, seat: 0 });
+    expect(reveal.data).toMatchObject({ 'QuizModeView.matches': 1, 'QuizModeView.revealed': { round: 0, values: [1, 1] } });
+    expect(reduceRoom(reveal, { ...answer, seat: 0 })).toBe(reveal);
+  });
+
+  it('only accepts each bidder’s first affordable bid', () => {
+    const base = { ...createRoom('auction', ['male', 'female'], 0), data: { 'AuctionModeView.round': 0, 'AuctionModeView.coins': { 0: 8, 1: 10 } } };
+    const bid = { type: 'sealBid', seat: 0, round: 0 } as const;
+    expect(reduceRoom(base, { ...bid, amount: 9 })).toBe(base);
+    const first = reduceRoom(base, { ...bid, amount: 5 });
+    expect(reduceRoom(first, { ...bid, amount: 8 })).toBe(first);
+    expect(reduceRoom(first, { ...bid, seat: 1, amount: 6 }).data['AuctionModeView.coins']).toEqual({ 0: 8, 1: 4 });
+  });
   it('turns a memory match into a durable public card and changes turn after acknowledgement', () => {
     const base = createRoom('memory', ['male', 'female'], 0);
     const matched = reduceRoom(base, {

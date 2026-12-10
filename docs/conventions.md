@@ -71,7 +71,7 @@ const queue = useModeState('X.queue', () =>
 
 ## 8. 消息可靠性与乱序
 
-- 上行 `patch` 会在同一帧合并成 `patchBatch`；下行广播合并到 32ms。**不要**在循环里逐条 `dispatch`。
+- 同一次操作的 `patch` 在微任务中合并成 `patchBatch`。多字段结算优先使用单个有游戏语义的 `dispatch`。
 - 收到 `seq` 更小的旧快照必须丢弃（`room:view-stale`），否则界面会退回上一帧。
 - 一次性写多个键时，能合并就合并；分散写很容易撞上每秒消息上限，丢掉的那条若是 `turn` 就表现为「对面没跟上」。
 
@@ -114,5 +114,5 @@ setUsed(picked.used);        // 写回共享状态，联机两端同一份记录
 - 不要在 `src/data/poseImages.ts` 上手改——它由 `npm run generate:poses` 生成。
 - 新增玩法后同时改：类型联合、注册表、状态层四张表、同屏渲染、联机 `case`、首页分类（见 game-modes.md 清单）。
 - 改完固定跑三条：`npm run typecheck`、`npm run lint`、`npm run build`。
-- dev server 不要加 `--host 127.0.0.1` 启动（当前 Vite 5.4.8 下会漏注入 `__WS_TOKEN__`，页面白屏）；用默认 `npm run dev` 访问 `http://localhost:5173`。
+- 用默认 `npm run dev` 启动开发服务器，访问 `http://localhost:5173`。
 - 提交时只 add 本次改动路径；工作区里的 `卡包重复校对.md` 是用户文件、`.workbuddy/` 是本地记忆，**不要 `git add -A`**。

@@ -49,6 +49,8 @@ export function normalizeCardPool(pool?: OnlineCard[]): OnlineCard[] {
     .map(item => ({
       task: item.task.trim(),
       themeName: item.themeName?.trim() || '任务包',
+      ...(typeof item.moveDelta === 'number' && Number.isFinite(item.moveDelta) && item.moveDelta !== 0
+        ? { moveDelta: Math.max(-12, Math.min(12, Math.trunc(item.moveDelta))) } : {}),
       executor: item.executor === 'male' || item.executor === 'female' || item.executor === 'both' || item.executor === 'together'
         ? item.executor
         : 'both'
@@ -162,11 +164,20 @@ export function reduceCard(state: RoomSnapshot, action: RoomAction): RoomSnapsho
         next[seat] = applyMoveDelta(typeof next[seat] === 'number' ? next[seat] : 0, first.moveDelta);
         data = { ...state.data, 'stage.steps': next };
         changedKeys.push('stage.steps');
+        if (state.mode === 'board' && next[seat] === 48) {
+          data['OnlineBoard.winner'] = seat;
+          changedKeys.push('OnlineBoard.winner');
+        }
       }
     }
     const continuation = first.continuation;
     let turn = state.turn;
-    if (continuation?.kind === 'endTurn') {
+    if (state.mode === 'board' && state.cards.length === 1 && data['OnlineBoard.winner'] == null) {
+      const current = data['OnlineBoard.turn'] ?? state.turn;
+      turn = current === 1 ? 0 : 1;
+      data = { ...data, 'OnlineBoard.turn': turn };
+      changedKeys.push('OnlineBoard.turn');
+    } else if (continuation?.kind === 'endTurn' && state.mode !== 'board') {
       turn = turn === 0 ? 1 : 0;
     } else if (continuation?.kind === 'sudoku' && state.mode === 'sudoku') {
       if (continuation.finish) {

@@ -1,5 +1,5 @@
-import { useDeckSeed, useModeState } from '../../rules/ModeRuntime';
-import { useEffect } from 'react';
+import { useDeckSeed, useModeAuthority, useModeRuntime, useModeState } from '../../rules/ModeRuntime';
+import { useEffect, useState } from 'react';
 import { ArrowLeft, Check, RefreshCw, Timer, X } from 'lucide-react';
 import { Player, Theme } from '../../types';
 import { ThemeTaskEntry, buildTaskPool, seededShuffle } from '../../utils/modeKit';
@@ -34,7 +34,16 @@ function TimedGame({ players, themes, onExit }: { players: Player[]; themes: The
   const [queue] = useModeState<ThemeTaskEntry[]>('TimedModeView.queue', () =>
     seededShuffle(buildTaskPool(players, themes) ?? [], `${deckSeed}:timed`)
   );
-  const [timeLeft, setTimeLeft] = useModeState('TimedModeView.timeLeft', TOTAL_SECONDS);
+  const runtime = useModeRuntime();
+  const isAuthority = useModeAuthority();
+  const [deadline] = useModeState('TimedModeView.deadline', () => {
+    const previous = runtime?.get('TimedModeView.timeLeft');
+    const remaining = typeof previous === 'number' ? previous : TOTAL_SECONDS;
+    return Date.now() + remaining * 1000;
+  });
+  const [finishedAt, setFinishedAt] = useModeState<number | null>('TimedModeView.finishedAt', null);
+  const [now, setNow] = useState(Date.now);
+  const timeLeft = Math.max(0, Math.min(TOTAL_SECONDS, Math.ceil((deadline - (finishedAt ?? now)) / 1000)));
   const [index, setIndex] = useModeState('TimedModeView.index', 0);
   const [score, setScore] = useModeState('TimedModeView.score', 0);
   const [done, setDone] = useModeState('TimedModeView.done', 0);
@@ -43,17 +52,13 @@ function TimedGame({ players, themes, onExit }: { players: Player[]; themes: The
 
   useEffect(() => {
     if (over) return;
-    const timer = window.setInterval(() => {
-      setTimeLeft(prev => {
-        if (prev <= 1) {
-          window.clearInterval(timer);
-          setOver(true);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => window.clearInterval(timer);
+    const tick = () => setNow(Date.now());
+    const timer = window.setInterval(tick, 250);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
   }, [over]);
 
   const current = queue[index];
@@ -61,11 +66,14 @@ function TimedGame({ players, themes, onExit }: { players: Player[]; themes: The
 
   // 任务全部完成时也视为结束，停止倒计时
   useEffect(() => {
-    if (exhausted) setOver(true);
-  }, [exhausted]);
+    if (isAuthority && !over && (exhausted || timeLeft === 0)) {
+      setFinishedAt(Math.min(deadline, Date.now()));
+      setOver(true);
+    }
+  }, [deadline, exhausted, isAuthority, over, setFinishedAt, setOver, timeLeft]);
 
   const complete = () => {
-    if (!current) return;
+    if (!current || over || Date.now() >= deadline) return;
     const theme = themes.find(t => t.id === current.themeId);
     setScore(prev => prev + themeIntensity(theme));
     setDone(prev => prev + 1);
@@ -73,6 +81,7 @@ function TimedGame({ players, themes, onExit }: { players: Player[]; themes: The
   };
 
   const skip = () => {
+    if (!current || over || Date.now() >= deadline) return;
     setSkipped(prev => prev + 1);
     setIndex(prev => prev + 1);
   };

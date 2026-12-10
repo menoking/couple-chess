@@ -7,6 +7,7 @@ import { formatTaskInstruction, resolveTaskRule } from './taskRules';
 import { applyMove as applyJungleMove, cellMeta, createJungleBoard, PIECE_NAMES, type JungleBoard } from '../utils/jungle';
 import { createGoBoard, GO_WINNER_CARDS, goCaptureRewards, goWinner, playMove, scoreGoBoard, type GoBoard } from '../utils/go';
 import { bothLocked, mergePools } from './lobby';
+import { reduceBoardRoll } from './boardRoll';
 import { isAuthorityOnlyState, isRestartState, privateKeyOf, seatScopedKey, turnBoundPrefixOf } from './registry';
 
 const emptyPick = () => ({ themeIds: [], locked: false });
@@ -68,14 +69,17 @@ const AUCTION_CONFIRMED_KEY = 'AuctionModeView.confirmed';
  * 对方（包括观战视角）拿不到。双方都提交后，房主一次性算出结果写进公共字段。
  */
 function sealBid(state: RoomSnapshot, seat: Seat, amount: number, round: number): RoomSnapshot {
-  if (state.data['AuctionModeView.round'] !== round) return state;
+  if (state.mode !== 'auction' || state.data['AuctionModeView.round'] !== round) return state;
   // 本轮已经揭晓就不再接受新的密封出价，避免重复结算
   if (state.data[AUCTION_REVEAL_KEY]) return state;
-  const value = Math.max(0, Math.floor(amount));
+  const coins = state.data['AuctionModeView.coins'] as Record<number, number> | undefined;
+  if (!Number.isInteger(amount) || amount < 0 || amount > (coins?.[seat] ?? 100)) return state;
+  const value = amount;
   const confirmedRaw = state.data[AUCTION_CONFIRMED_KEY];
   const confirmed: [boolean, boolean] = Array.isArray(confirmedRaw)
     ? [confirmedRaw[0] === true, confirmedRaw[1] === true]
     : [false, false];
+  if (confirmed[seat]) return state;
   confirmed[seat] = true;
 
   const data: Record<string, unknown> = {
@@ -126,8 +130,18 @@ function sealSubmit(
   round: number,
   value: string | number | null
 ): RoomSnapshot {
+  const quiz = state.mode === 'quiz' && scope === 'QuizModeView';
+  const game = state.data['JubenshaModeView.game'] as { phase?: string; actIndex?: number } | undefined;
+  if (quiz) {
+    if (round !== (state.data['QuizModeView.round'] ?? 0) || typeof value !== 'number' || !Number.isInteger(value) || value < 0) return state;
+  } else if (state.mode !== 'jubensha' || scope !== 'JubenshaModeView.decision'
+      || game?.phase !== 'act_decision' || round !== (game.actIndex ?? 0) + 1 || typeof value !== 'string') {
+    return state;
+  }
   const revealedKey = `${scope}.revealed`;
   const sealedKey = (target: Seat) => seatScopedKey(`${scope}.sealed`, target);
+  const mySubmission = state.data[sealedKey(seat)] as { round?: number } | undefined;
+  if (mySubmission?.round === round) return state;
   const current = state.data[revealedKey] as { round?: number } | undefined;
   // 同一轮已经揭晓就不再接受新的提交，避免重复结算
   if (current && typeof current.round === 'number' && current.round >= round) return state;
@@ -142,6 +156,10 @@ function sealSubmit(
   if (a?.round === round && b?.round === round) {
     data[revealedKey] = { round, values: [a.value, b.value] };
     changedKeys.push(revealedKey);
+    if (quiz && a.value === b.value) {
+      data['QuizModeView.matches'] = Number(data['QuizModeView.matches'] ?? 0) + 1;
+      changedKeys.push('QuizModeView.matches');
+    }
   }
   const writeSeq = state.seq + 1;
   return {
@@ -189,6 +207,13 @@ export function reduceRoom(state: RoomSnapshot, action: RoomAction): RoomSnapsho
     baseSeq < (state.dataResetSeq ?? 0) || (state.dataSeq?.[key] ?? 0) > baseSeq;
 
   const validatePatch = (key: string, value: unknown, seat: Seat): boolean => {
+    const privateSeat = privateKeyOf(key);
+    if (privateSeat !== null && privateSeat !== seat) return false;
+    if (isRestartState(key)) {
+      const previous = state.data[key] ?? 0;
+      return (value === 0 && !(key in state.data)) ||
+        (typeof previous === 'number' && value === previous + 1);
+    }
     if (isAuthorityOnlyState(key) && seat !== state.hostSeat) return false;
     const turnPrefix = turnBoundPrefixOf(key);
     if (!turnPrefix || isCardInternalKey(key)) return true;
@@ -199,6 +224,8 @@ export function reduceRoom(state: RoomSnapshot, action: RoomAction): RoomSnapsho
   };
 
   switch (action.type) {
+    case 'boardRoll':
+      return reduceBoardRoll(state, action);
     case 'jungleMove': {
       const prefix = 'JungleModeView.';
       if (state.mode !== 'jungle' || state.data[`${prefix}phase`] !== 'play' || state.cards.length > 0) return state;
@@ -365,7 +392,7 @@ export function reduceRoom(state: RoomSnapshot, action: RoomAction): RoomSnapsho
       const turnPrefix = turnBoundPrefixOf(action.key);
       let startConfirmTurn: number | null = null;
       // 抽卡内部键不参与回合裁决，见 isCardInternalKey 的说明
-      if (turnPrefix && !isCardInternalKey(action.key)) {
+      if (turnPrefix && !isCardInternalKey(action.key) && !isRestartState(action.key)) {
         const started = isGameStarted(state, turnPrefix);
         const owner = viewTurnOf(state, turnPrefix);
         // 首次写入某个键 = 房主写初值，一律放行；否则对局中连房主自己的初始化
@@ -401,7 +428,7 @@ export function reduceRoom(state: RoomSnapshot, action: RoomAction): RoomSnapsho
         }));
       }
       // 视图用 runId 重挂内层组件重开一局；清空全部玩法局部状态，两端一起重开
-      const resetting = isRestartState(action.key);
+      const resetting = isRestartState(action.key) && action.value !== 0;
       const data = resetting
         ? { [action.key]: action.value }
         : { ...state.data, [action.key]: action.value };
@@ -415,7 +442,10 @@ export function reduceRoom(state: RoomSnapshot, action: RoomAction): RoomSnapsho
         ? { [action.key]: writeSeq }
         : { ...(state.dataSeq ?? {}), [action.key]: writeSeq };
       if (turnPrefix && startConfirmTurn !== null) dataSeq[`${turnPrefix}turn`] = writeSeq;
-      return bump({ ...state, data, dataSeq, dataResetSeq: resetting ? writeSeq : state.dataResetSeq });
+      return bump({
+        ...state, data, dataSeq, dataResetSeq: resetting ? writeSeq : state.dataResetSeq,
+        ...(resetting ? { cards: [], turn: state.hostSeat } : {})
+      });
     }
 
     case 'patchBatch': {
@@ -427,7 +457,7 @@ export function reduceRoom(state: RoomSnapshot, action: RoomAction): RoomSnapsho
         }
         keys.add(entry.key);
       }
-      if (action.entries.some(entry => isRestartState(entry.key))) return state;
+      if (action.entries.some(entry => isRestartState(entry.key) && entry.value !== 0)) return state;
       const cardEntries = action.entries
         .map(entry => ({ entry, found: extractCard(entry.value) }))
         .filter(item => item.found !== null);
@@ -769,6 +799,7 @@ export function reduceRoom(state: RoomSnapshot, action: RoomAction): RoomSnapsho
         { ...state.picks[0], locked: true },
         { ...state.picks[1], locked: true }
       ];
+      if (action.themeIds) picks[action.seat].themeIds = action.themeIds;
       // 免卡包玩法（故事接龙 / 问答 / 剧本 / 转盘 / 姿势）传空池，
       // 不要塞兜底卡：这些玩法根本不读公共题库。
       const pool = action.pool.length > 0 ? mergePools(action.pool, []) : [];

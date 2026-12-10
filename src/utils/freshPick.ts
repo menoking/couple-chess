@@ -34,23 +34,22 @@ export function pickFresh<T>(
   keyOf: (item: T) => string
 ): FreshPick<T> | null {
   if (items.length === 0) return null;
-  const keys = items.map(keyOf);
-  // 只保留仍存在于池里的 key，防止题库改动后旧记录把整池判成已抽
-  const usedSet = new Set((used ?? []).filter(key => keys.includes(key)));
-  let candidates: readonly T[] = items.filter((_item, index) => !usedSet.has(keys[index]));
-  let reset = false;
-  if (candidates.length === 0) {
-    candidates = items;
-    usedSet.clear();
-    reset = true;
+  const byKey = new Map<string, T>();
+  for (const item of items) {
+    const key = keyOf(item);
+    if (!byKey.has(key)) byKey.set(key, item);
   }
-  const item = candidates[Math.floor(Math.random() * candidates.length)];
-  const key = keyOf(item);
-  const nextUsed = reset ? [key] : [...usedSet, key];
+  // 只保留仍存在于池里的 key，防止题库改动后旧记录把整池判成已抽
+  const usedSet = new Set((used ?? []).filter(key => byKey.has(key)));
+  const reset = usedSet.size === byKey.size;
+  if (reset) usedSet.clear();
+  const candidates = [...byKey.keys()].filter(key => !usedSet.has(key));
+  const key = candidates[Math.floor(Math.random() * candidates.length)];
+  const nextUsed = [...usedSet, key];
   return {
-    item,
+    item: byKey.get(key)!,
     used: nextUsed,
     reset,
-    remaining: Math.max(0, keys.length - nextUsed.length)
+    remaining: byKey.size - nextUsed.length
   };
 }

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Cloud, Download, LogOut, Upload, X } from 'lucide-react';
-import { useCloud } from './useCloud';
+import { TEST_ACCOUNT, useCloud } from './useCloud';
 import {
   clockTime,
   copyDiagnostics,
@@ -106,14 +106,14 @@ export function CloudPanel({
           <div className="flex items-center gap-2 text-base font-bold text-white">
             <Cloud size={18} className="text-[#64D2FF]" /> 账号与联机
           </div>
-          <button type="button" onClick={onClose} className="ios-btn flex h-8 w-8 items-center justify-center rounded-full bg-white/10 text-gray-300">
+          <button type="button" onClick={onClose} aria-label="关闭账号面板" className="ios-btn flex h-8 w-8 items-center justify-center rounded-full bg-white/10 text-gray-300">
             <X size={15} />
           </button>
         </div>
 
         {isSandbox && (
           <div className="mb-3 rounded-xl border border-[#FF9F0A]/30 bg-[#FF9F0A]/10 px-3 py-2 text-[11px] font-bold text-[#FFB340]">
-            沙盒模式：与正式数据完全隔离
+            沙盒模式 · 独立本地存档
           </div>
         )}
 
@@ -124,7 +124,7 @@ export function CloudPanel({
               <div>在 Vercel 加环境变量 `VITE_SUPABASE_URL` 与 `VITE_SUPABASE_ANON_KEY`，然后重新部署即可。</div>
             </div>
             <div className="rounded-xl border border-white/10 bg-white/[0.04] p-4">
-              未配置时 24 个本地玩法照常可用，数据只在这台设备上。
+              23 个本地玩法照常可用，数据保存在这台设备上。
             </div>
           </div>
         )}
@@ -168,14 +168,16 @@ export function CloudPanel({
                 切到{mode === 'signin' ? '注册' : '登录'}
               </button>
             </div>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => run(async () => { await cloud.signInTest(); })}
-              className="ios-btn h-11 w-full rounded-full border border-dashed border-white/20 text-xs font-bold text-[#64D2FF] disabled:opacity-30"
-            >
-              一键进入测试账号（test / test1234）
-            </button>
+            {TEST_ACCOUNT && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => run(async () => { await cloud.signInTest(); })}
+                className="ios-btn h-11 w-full rounded-full border border-dashed border-white/20 text-xs font-bold text-[#64D2FF] disabled:opacity-30"
+              >
+                进入本机测试账号
+              </button>
+            )}
           </div>
         )}
 
@@ -303,7 +305,7 @@ export function CloudPanel({
             <div>服务 {snap.host ?? '—'} · 沙盒 {snap.sandbox ? '是' : '否'}</div>
             <div>账号 {shortId(snap.userId)} · 小屋 {shortId(snap.spaceId)}</div>
             <div>
-              设备 {snap.deviceId === 'dev-unknown' ? 'dev-unknown（两台会撞房主）' : shortId(snap.deviceId)}
+              设备 {shortId(snap.deviceId)}
             </div>
             <div>当前玩法 {snap.gameMode ?? '—'} · 联机 {snap.onlineModeAvailable ? '全部玩法可用' : '不可用'}</div>
             <div>

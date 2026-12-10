@@ -39,9 +39,10 @@ create or replace function public.is_space_member(p_space uuid)
 returns boolean
 language sql
 security definer
+set search_path = ''
 stable
 as $$
-  select exists (
+  select not exists (select 1 from auth.users u where u.id = p_space) and exists (
     select 1 from public.space_members m
     where m.space_id = p_space and m.user_id = auth.uid()
   );
@@ -68,7 +69,9 @@ create policy members_select on public.space_members
 
 drop policy if exists members_insert on public.space_members;
 create policy members_insert on public.space_members
-  for insert with check (user_id = auth.uid());
+  for insert with check (user_id = auth.uid() and exists (
+    select 1 from public.spaces s where s.id = space_id and s.created_by = auth.uid()
+  ));
 
 drop policy if exists data_all on public.space_data;
 create policy data_all on public.space_data
@@ -80,13 +83,15 @@ create or replace function public.join_space_by_code(p_code text)
 returns table (space_id uuid, seat int, name text, invite_code text)
 language plpgsql
 security definer
+set search_path = ''
 as $$
 declare
   v_space public.spaces;
   v_seat int;
   v_existing int;
 begin
-  select * into v_space from public.spaces s where upper(s.invite_code) = upper(p_code);
+  if auth.uid() is null then raise exception '请先登录'; end if;
+  select * into v_space from public.spaces s where upper(s.invite_code) = upper(p_code) for update;
   if not found then
     raise exception '邀请码不存在';
   end if;
@@ -102,7 +107,7 @@ begin
 
   select c.candidate into v_seat
     from (select 0 as candidate union select 1) c
-   where c.candidate not in (select seat from public.space_members where space_id = v_space.id)
+   where c.candidate not in (select m.seat from public.space_members m where m.space_id = v_space.id)
    limit 1;
 
   if v_seat is null then
@@ -116,6 +121,7 @@ begin
 end;
 $$;
 
+revoke all on function public.join_space_by_code(text) from public, anon;
 grant execute on function public.join_space_by_code(text) to authenticated;
 
 -- Realtime 用不到表级订阅（对局状态走 broadcast），如需跨设备推送题库更新，
@@ -155,5 +161,25 @@ drop policy if exists data_owner_all on public.space_data;
 create policy data_owner_all on public.space_data
   for all using (space_id = auth.uid())
   with check (space_id = auth.uid());
+
+
+-- Realtime 在加入私有频道时检查这些策略。账号 UUID 后必须跟分隔符。
+drop policy if exists cfc_room_read on realtime.messages;
+create policy cfc_room_read on realtime.messages for select to authenticated
+using (
+  extension in ('broadcast', 'presence') and (
+    (select realtime.topic()) = 'cfc-space-rooms-' || (select auth.uid())::text or
+    (select realtime.topic()) like 'cfc-room-' || (select auth.uid())::text || '-%'
+  )
+);
+
+drop policy if exists cfc_room_send on realtime.messages;
+create policy cfc_room_send on realtime.messages for insert to authenticated
+with check (
+  extension in ('broadcast', 'presence') and (
+    (select realtime.topic()) = 'cfc-space-rooms-' || (select auth.uid())::text or
+    (select realtime.topic()) like 'cfc-room-' || (select auth.uid())::text || '-%'
+  )
+);
 
 notify pgrst, 'reload schema';

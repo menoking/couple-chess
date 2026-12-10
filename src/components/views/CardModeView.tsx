@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, Layers3, User, UserRound, X } from 'lucide-react';
 import { Player, TaskEventData, Theme } from '../../types';
 import { taskKeyOf } from '../../utils/freshPick';
+import { createRewardFallbackTask, rewardCandidates } from '../../rules/taskRules';
 
 interface CardModeViewProps {
   players: Player[];
@@ -11,7 +12,7 @@ interface CardModeViewProps {
   /** excludeKeys：本局已经抽过的卡（文本 + 步数），抽卡时不再重复 */
   onDrawTask: (excludeKeys?: readonly string[]) => TaskEventData | null;
   onTaskTrigger: (data: TaskEventData) => void;
-  onEndTurn: () => void;
+  localDrawnKeys?: readonly string[];
   /** 队列里还有没确认的卡：双方抽卡按钮都要锁住 */
   pendingCards: number;
   onBack: () => void;
@@ -23,7 +24,7 @@ export function CardModeView({
   currentTurn,
   onDrawTask,
   onTaskTrigger,
-  onEndTurn,
+  localDrawnKeys,
   pendingCards,
   onBack
 }: CardModeViewProps) {
@@ -31,16 +32,9 @@ export function CardModeView({
   const mySeat = runtime?.seat ?? null;
   const activePlayer = players[currentTurn];
   const activeTheme = themes.find(t => t.id === activePlayer.themeId);
-  const [drawnKeys, setDrawnKeys] = useModeState<Set<string>>('CardModeView.drawnKeys', () => new Set());
+  const [drawnKeys, setDrawnKeys] = useModeState<Set<string>>('CardModeView.drawnKeys', () => new Set(localDrawnKeys));
   // 抽卡提交锁：翻卡等待期间不能重复触发，否则会连续抽多张
   const [submitting, setSubmitting] = useState(false);
-  const maleThemeId = players[0]?.themeId;
-  const femaleThemeId = players[1]?.themeId;
-
-  useEffect(() => {
-    setDrawnKeys(new Set());
-  }, [maleThemeId, femaleThemeId]);
-
   // 回合切换后解除提交锁
   useEffect(() => {
     setSubmitting(false);
@@ -50,8 +44,19 @@ export function CardModeView({
     () => players.map(player => ({ player, theme: themes.find(theme => theme.id === player.themeId) })),
     [players, themes]
   );
-  const totalCards = themeDecks.reduce((sum, deck) => sum + (deck.theme?.tasks.length || 0), 0);
-  const remainingCards = Math.max(0, totalCards - drawnKeys.size);
+  const deckCards = useMemo(() => {
+    const cards = new Map<string, number>();
+    for (const { player, theme } of themeDecks) {
+      const candidates = rewardCandidates(theme?.tasks ?? [], task => task, player.id, 1 - player.id);
+      for (const task of candidates.length ? candidates : [createRewardFallbackTask()]) {
+        const key = taskKeyOf({ text: task.text, moveDelta: runtime ? 0 : task.moveDelta });
+        if (!cards.has(key)) cards.set(key, player.id);
+      }
+    }
+    return [...cards];
+  }, [themeDecks, runtime]);
+  const remainingCards = deckCards.filter(([key]) => !drawnKeys.has(key)).length;
+  const waitingForPeer = mySeat !== null && mySeat !== currentTurn;
 
   const handleDrawTask = () => {
     // 联机时只有当前回合方能抽卡，且一次回合只能抽一次
@@ -72,9 +77,7 @@ export function CardModeView({
       next.add(taskKeyOf({ text: task.sourceTaskText ?? task.task, moveDelta: task.moveDelta }));
       return next;
     });
-    onTaskTrigger(task);
-    // 抽卡玩法一次抽卡就是一个回合，抽完交给对方
-    onEndTurn();
+    onTaskTrigger({ ...task, continuation: { kind: 'endTurn' } });
   };
 
   return (
@@ -186,7 +189,7 @@ export function CardModeView({
               <div>
                 <div className="text-xs font-bold uppercase tracking-widest text-gray-500">任务牌堆</div>
                 <div className="mt-1 text-sm text-gray-300">
-                  已抽 {drawnKeys.size} 张 · 剩余 {remainingCards} 张
+                  已抽 {deckCards.length - remainingCards} 张 · 剩余 {remainingCards} 张
                 </div>
                 {remainingCards <= 0 && (
                   <div className="mt-1 text-[10px] font-bold text-[#FFD60A]">牌堆已抽空，下一抽自动重新洗牌</div>
@@ -195,29 +198,27 @@ export function CardModeView({
               <div className="text-2xl font-bold text-white">{remainingCards}</div>
             </div>
             <div className="grid grid-cols-4 gap-2">
-              {themeDecks.flatMap(({ player, theme }) =>
-                (theme?.tasks || []).map((task, index) => {
-                  const key = taskKeyOf(task);
+              {deckCards.map(([key, owner]) => {
                   const isDrawn = drawnKeys.has(key);
                   return (
                     <div
-                      key={`${player.id}-${index}`}
+                      key={key}
                       aria-label={isDrawn ? '已抽取卡片' : '未抽取卡片'}
                       className={`relative aspect-[4/5] overflow-hidden rounded-xl border transition-all duration-500 ${
                         isDrawn
                           ? 'border-white/5 bg-black/40 opacity-25 grayscale'
-                          : player.id === 0
+                          : owner === 0
                             ? 'border-[#0A84FF]/40 bg-[#0A84FF]/15'
                             : 'border-[#FF375F]/40 bg-[#FF375F]/15'
                       }`}
                     >
                       <div
                         className={`absolute inset-1 rounded-lg border ${
-                          player.id === 0 ? 'border-[#0A84FF]/30' : 'border-[#FF375F]/30'
+                          owner === 0 ? 'border-[#0A84FF]/30' : 'border-[#FF375F]/30'
                         }`}
                         style={{
                           backgroundImage:
-                            player.id === 0
+                            owner === 0
                               ? 'repeating-linear-gradient(135deg, rgba(10,132,255,.16) 0 2px, transparent 2px 7px)'
                               : 'repeating-linear-gradient(135deg, rgba(255,55,95,.16) 0 2px, transparent 2px 7px)'
                         }}
@@ -229,8 +230,7 @@ export function CardModeView({
                       )}
                     </div>
                   );
-                })
-              )}
+                })}
             </div>
           </div>
         </div>
@@ -238,7 +238,7 @@ export function CardModeView({
         <button
           type="button"
           onClick={handleDrawTask}
-          disabled={submitting || pendingCards > 0}
+          disabled={waitingForPeer || submitting || pendingCards > 0}
           className="mx-4 mb-2 h-[clamp(176px,30dvh,244px)] ios-glass rounded-[clamp(20px,4dvh,32px)] flex flex-col items-center justify-center px-6 border border-white/10 shadow-2xl shrink-0 ios-btn disabled:opacity-60"
         >
           <div
@@ -250,7 +250,7 @@ export function CardModeView({
               ? '等待任务确认…'
               : submitting
                 ? '正在抽卡…'
-                : `${activePlayer.name}回合：点击卡牌抽取任务`}
+                : waitingForPeer ? `等待${activePlayer.name}抽卡` : `${activePlayer.name}回合：点击卡牌抽取任务`}
           </div>
           <div className="w-16 h-16 rounded-[20px] bg-white/5 flex items-center justify-center mb-3">
             <Layers3

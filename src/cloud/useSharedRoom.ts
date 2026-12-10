@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ROOM_PROTOCOL_VERSION, type PendingCard, type RoomAction, type RoomActionEnvelope, type RoomSnapshot, type Seat } from '../rules/types';
 import { reduceRoom, viewFor } from '../rules/room';
 import { extractCard } from '../rules/cards';
-import { privateKeyOf } from '../rules/registry';
+import { isRestartState, privateKeyOf } from '../rules/registry';
 import { reviveValue, serializeValue, type ModeRuntimeValue } from '../rules/ModeRuntime';
 import { createTransport, type RoomTransport, type TransportKind } from './transport';
 import { diagLog, setDiagnosticContext } from './diagnostics';
@@ -33,9 +33,11 @@ export interface SharedRoomResult {
 }
 
 const ROOM_SNAPSHOT_PREFIX = 'cfc:room-snapshot:';
+let lastHostSession: { roomId: string; snapshot: RoomSnapshot } | null = null;
 
 export interface RoomViewDelta {
   protocolVersion: number;
+  roomSessionId?: string;
   baseSeq: number;
   seq: number;
   changes: Partial<Omit<RoomSnapshot, 'data' | 'dataSeq'>>;
@@ -71,6 +73,7 @@ export function createViewDelta(previous: RoomSnapshot, next: RoomSnapshot): Roo
   });
   return {
     protocolVersion: ROOM_PROTOCOL_VERSION,
+    roomSessionId: next.roomSessionId,
     baseSeq: previous.seq,
     seq: next.seq,
     changes: changes as RoomViewDelta['changes'],
@@ -85,6 +88,7 @@ export function applyViewDelta(current: RoomSnapshot, delta: RoomViewDelta): Roo
   if (
     !delta || typeof delta !== 'object' ||
     delta.protocolVersion !== ROOM_PROTOCOL_VERSION ||
+    delta.roomSessionId !== current.roomSessionId ||
     typeof delta.baseSeq !== 'number' ||
     typeof delta.seq !== 'number' ||
     delta.baseSeq !== current.seq ||
@@ -160,15 +164,20 @@ export function loadRoomSnapshot(roomId: string): RoomSnapshot | null {
     delete safeParsed.actorSeat;
     delete safeParsed.baseSeq;
     // 旧快照只保留大厅结构和主题 id；玩法状态、卡面与旧题库都不可信，恢复时本地重建。
-    return normalizeRoomSnapshot({
+    const lobby = normalizeRoomSnapshot({
       ...(safeParsed as unknown as RoomSnapshot),
-      cards: [],
-      cardPool: [],
-      draftPools: [[], []],
-      data: {},
-      dataSeq: {},
-      dataResetSeq: 0
+      cards: [], cardPool: [], draftPools: [[], []], data: {}, dataSeq: {}, dataResetSeq: 0
     });
+    if (!lobby.lobbyLocked) return lobby;
+    // 硬刷新后只保留选包。明确回大厅重新开局，并让对方丢弃旧的玩法状态。
+    return {
+      ...lobby,
+      seq: lobby.seq + 1,
+      dataResetSeq: lobby.seq + 1,
+      turn: lobby.hostSeat,
+      lobbyLocked: false,
+      picks: [{ ...lobby.picks[0], locked: false }, { ...lobby.picks[1], locked: false }]
+    };
   } catch {
     return null;
   }
@@ -176,6 +185,7 @@ export function loadRoomSnapshot(roomId: string): RoomSnapshot | null {
 
 /** 用户主动「开始新一局」时清掉旧快照，避免把上一局的锁定状态带过来 */
 export function clearRoomSnapshot(roomId: string): void {
+  if (lastHostSession?.roomId === roomId) lastHostSession = null;
   try {
     window.sessionStorage.removeItem(ROOM_SNAPSHOT_PREFIX + roomId);
   } catch {
@@ -202,7 +212,7 @@ export function saveRoomSnapshot(roomId: string, snapshot: RoomSnapshot): void {
 }
 
 /** 公共频道兜底快照：去掉卡面明文与他人私有状态，只保留房间结构。 */
-export function publicSnapshot(state: RoomSnapshot): RoomSnapshot {
+export function publicSnapshot(state: RoomSnapshot, hostId = getDeviceId()): RoomSnapshot {
   const data: Record<string, unknown> = {};
   const dataSeq: Record<string, number> = {};
   const contentKeys = [
@@ -222,7 +232,7 @@ export function publicSnapshot(state: RoomSnapshot): RoomSnapshot {
   });
   return {
     ...state,
-    hostId: getDeviceId(),
+    hostId,
     cards: state.cards.map(card => ({ ...card, card: null })),
     cardPool: [],
     draftPools: [[], []],
@@ -283,6 +293,7 @@ function rejectionReason(state: RoomSnapshot, action: RoomAction): string {
 export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
   const { roomId, mySeat, hostSeat, kind, enabled, onConflict } = input;
   const isHost = mySeat === hostSeat;
+  const deviceId = getDeviceId(kind === 'local');
   const onConflictRef = useRef(onConflict);
   onConflictRef.current = onConflict;
 
@@ -293,16 +304,18 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
 
   const transportRef = useRef<RoomTransport | null>(null);
   const authoritativeRef = useRef<RoomSnapshot | null>(null);
+  const confirmedView = useRef<RoomSnapshot | null>(null);
+  const expectedSessionId = useRef<string>();
   const viewRef = useRef<RoomSnapshot | null>(null);
   const listeners = useRef(new Set<() => void>());
   const reviveCache = useRef(new Map<string, { raw: unknown; value: unknown }>());
   const localVersion = useRef(0);
   const viewReady = useRef(false);
   const lastPresence = useRef('');
-  const deviceSeats = useRef(new Map<string, Seat>([[getDeviceId(), mySeat]]));
+  const deviceSeats = useRef(new Map<string, Seat>([[deviceId, mySeat]]));
   const seenActionIds = useRef(new Set<string>());
   const actionIds = useRef(new WeakMap<object, string>());
-  const queuedActions = useRef<Array<{ envelope: RoomActionEnvelope; expiresAt: number }>>([]);
+  const queuedActions = useRef<Array<{ envelope: RoomActionEnvelope }>>([]);
   const actionReceipts = useRef(new Map<string, { accepted: boolean; seq: number; seat: Seat }>());
   const pendingActions = useRef(new Map<string, {
     envelope: RoomActionEnvelope;
@@ -311,19 +324,19 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
     sentAt: number;
   }>());
   const lastSentViews = useRef(new Map<Seat, RoomSnapshot>());
+  const patchQueue = useRef<{ baseSeq: number; entries: Array<{ key: string; value: unknown }> } | null>(null);
   const syncStats = useRef({ full: 0, delta: 0, bytes: 0 });
   const initialRef = useRef(input.createInitial);
   initialRef.current = input.createInitial;
 
   const applySnapshot = useCallback((next: RoomSnapshot) => {
     const normalized = normalizeRoomSnapshot(next);
-    localVersion.current = 0;
+    localVersion.current += 1;
     viewRef.current = normalized;
     setSnapshot(normalized);
     listeners.current.forEach(listener => listener());
   }, []);
 
-  const publishTimer = useRef<number | null>(null);
   const pendingPublish = useRef<RoomSnapshot | null>(null);
 
   const sendView = useCallback((state: RoomSnapshot, seat: Seat, forceFull = false) => {
@@ -349,11 +362,9 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
   }, []);
 
   const flushPublish = useCallback(() => {
-    publishTimer.current = null;
     const target = pendingPublish.current;
     pendingPublish.current = null;
     if (!target) return;
-    if (roomId) saveRoomSnapshot(roomId, target);
     ([0, 1] as Seat[]).forEach(seat => {
       if (seat === mySeat) return;
       try {
@@ -365,39 +376,20 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
         });
       }
     });
+    if (roomId) saveRoomSnapshot(roomId, target);
   }, [mySeat, roomId, sendView]);
 
   const publish = useCallback(
     (state: RoomSnapshot, immediate = false) => {
       // 本机立刻落地：操作手感不能等广播
       applySnapshot(viewFor(state, mySeat));
+      const alreadyQueued = pendingPublish.current !== null;
       pendingPublish.current = state;
-      if (immediate) {
-        if (publishTimer.current !== null) window.clearTimeout(publishTimer.current);
-        flushPublish();
-        return;
-      }
-      if (publishTimer.current !== null) return;
-      // 高频玩法 patch 保留一帧内合并；回合、卡片和大厅动作直接发出。
-      publishTimer.current = window.setTimeout(flushPublish, 16);
+      if (immediate) flushPublish();
+      else if (!alreadyQueued) queueMicrotask(flushPublish);
     },
     [applySnapshot, flushPublish, mySeat]
   );
-
-  // 卸载前把最后一帧补发出去，避免「刚操作完就退房」把末态丢掉
-  useEffect(() => () => {
-    if (publishTimer.current !== null) window.clearTimeout(publishTimer.current);
-    const target = pendingPublish.current;
-    if (!target || !transportRef.current) return;
-    ([0, 1] as Seat[]).forEach(seat => {
-      if (seat === mySeat) return;
-      try {
-        sendView(target, seat);
-      } catch {
-        // 卸载途中发送失败可忽略
-      }
-    });
-  }, [mySeat, sendView]);
 
   const applyAction = useCallback(
     (action: RoomAction) => {
@@ -434,7 +426,7 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
     diagLog('room:envelope-rejected', {
       reason,
       actionId: envelope?.actionId,
-      device: envelope?.deviceId?.slice(0, 8),
+      device: typeof envelope?.deviceId === 'string' ? envelope.deviceId.slice(0, 8) : undefined,
       seat: envelope?.actorSeat
     });
     if (reason !== 'duplicate-action' && (envelope?.actorSeat === 0 || envelope?.actorSeat === 1)) {
@@ -444,13 +436,13 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
     if (current) publish(current, true);
   }, [publish]);
 
-  const acceptEnvelope = useCallback((value: unknown, allowQueue = true) => {
+  const acceptEnvelope = useCallback((value: unknown) => {
     if (!isHost) return;
     const candidate = value as Partial<RoomActionEnvelope> | null;
     if (candidate?.actionId) {
       const receipt = actionReceipts.current.get(candidate.actionId);
       if (receipt) {
-        if (candidate.deviceId !== getDeviceId()) {
+        if (candidate.deviceId !== deviceId) {
           transportRef.current?.sendTo(receipt.seat, 'action-ack', {
             actionId: candidate.actionId,
             accepted: receipt.accepted,
@@ -462,36 +454,29 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
     }
     const checked = validateActionEnvelope(value, deviceSeats.current, seenActionIds.current);
     if (!checked.ok) {
-      if (checked.reason === 'unknown-device' && allowQueue && value && typeof value === 'object') {
+      if (checked.reason === 'unknown-device' && value && typeof value === 'object') {
         const envelope = value as RoomActionEnvelope;
         if (typeof envelope.deviceId === 'string' && (envelope.actorSeat === 0 || envelope.actorSeat === 1)) {
           if (queuedActions.current.some(item => item.envelope.actionId === envelope.actionId)) return;
-          queuedActions.current.push({ envelope, expiresAt: Date.now() + 1200 });
+          if (queuedActions.current.length >= 32) return;
+          const pending = { envelope };
+          queuedActions.current.push(pending);
           window.setTimeout(() => {
-            const index = queuedActions.current.findIndex(item => item.envelope.actionId === envelope.actionId);
+            const index = queuedActions.current.indexOf(pending);
             if (index < 0) return;
-            const [pending] = queuedActions.current.splice(index, 1);
-            const retry = validateActionEnvelope(pending.envelope, deviceSeats.current, seenActionIds.current);
-            if (retry.ok) {
-              seenActionIds.current.add(retry.envelope.actionId);
-              const accepted = applyAction(normalizeEnvelopeAction(retry.envelope));
-              const seq = authoritativeRef.current?.seq ?? retry.envelope.baseSeq;
-              actionReceipts.current.set(retry.envelope.actionId, { accepted, seq, seat: retry.envelope.actorSeat });
-              if (retry.envelope.deviceId !== getDeviceId()) {
-                transportRef.current?.sendTo(retry.envelope.actorSeat, 'action-ack', {
-                  actionId: retry.envelope.actionId,
-                  accepted,
-                  seq
-                });
-              }
-            } else {
-              rejectEnvelope(retry.reason, pending.envelope);
-            }
+            queuedActions.current.splice(index, 1);
+            rejectEnvelope('unknown-device', envelope);
           }, 1250);
           return;
         }
       }
       rejectEnvelope(checked.reason, value as Partial<RoomActionEnvelope>);
+      return;
+    }
+    const current = authoritativeRef.current;
+    if (!current) return;
+    if (checked.envelope.roomSessionId !== current.roomSessionId || checked.envelope.baseSeq < current.dataResetSeq) {
+      rejectEnvelope('round-changed', checked.envelope);
       return;
     }
     seenActionIds.current.add(checked.envelope.actionId);
@@ -506,14 +491,14 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
       const oldest = actionReceipts.current.keys().next().value as string | undefined;
       if (oldest) actionReceipts.current.delete(oldest);
     }
-    if (checked.envelope.deviceId !== getDeviceId()) {
+    if (checked.envelope.deviceId !== deviceId) {
       transportRef.current?.sendTo(checked.envelope.actorSeat, 'action-ack', {
         actionId: checked.envelope.actionId,
         accepted,
         seq
       });
     }
-  }, [applyAction, isHost, rejectEnvelope]);
+  }, [applyAction, deviceId, isHost, rejectEnvelope]);
 
   useEffect(() => {
     if (!enabled || !roomId) {
@@ -523,6 +508,17 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
 
     let cancelled = false;
     const pendingActionMap = pendingActions.current;
+    const clearPendingActions = () => {
+      pendingActionMap.forEach(item => {
+        if (item.timer !== null) window.clearTimeout(item.timer);
+      });
+      pendingActionMap.clear();
+      patchQueue.current = null;
+    };
+    const isCurrentSession = (id: unknown) => {
+      const known = expectedSessionId.current ?? confirmedView.current?.roomSessionId ?? viewRef.current?.roomSessionId;
+      return typeof id === 'string' && (known === undefined || known === id);
+    };
     const transportStartedAt = Date.now();
     let firstViewLogged = false;
     const markFirstView = (source: string, seq: number) => {
@@ -534,19 +530,20 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
     setError(null);
     setSnapshot(null);
     viewRef.current = null;
+    confirmedView.current = null;
+    expectedSessionId.current = undefined;
+    reviveCache.current.clear();
+    setPresence([]);
     viewReady.current = false;
     lastPresence.current = '';
-    deviceSeats.current = new Map([[getDeviceId(), mySeat]]);
+    deviceSeats.current = new Map([[deviceId, mySeat]]);
     seenActionIds.current.clear();
     queuedActions.current = [];
     actionReceipts.current.clear();
     lastSentViews.current.clear();
     syncStats.current = { full: 0, delta: 0, bytes: 0 };
     const connectionSyncStats = syncStats.current;
-    pendingActions.current.forEach(item => {
-      if (item.timer !== null) window.clearTimeout(item.timer);
-    });
-    pendingActions.current.clear();
+    clearPendingActions();
     setDiagnosticContext({ roomStatus: 'connecting', roomError: null, presence: [], viewReady: false });
     diagLog('room:transport', { kind, room: roomId.slice(-8), seat: mySeat, isHost });
 
@@ -554,37 +551,42 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
       onPublic: (messageKind, data) => {
         if (cancelled) return;
         // 公共频道兜底：座位频道丢包时，访客也能从房主心跳拿到房间结构
-        if (messageKind === 'room-sync') {
+        if (messageKind === 'room-seq' || messageKind === 'room-sync') {
+          if (!data || typeof data !== 'object') return;
           const incoming = data as RoomSnapshot;
-          // 两端都自认房主：设备号大的一方主动重进让位，避免两端各跑一份结算
-          if (isHost && incoming.hostId && incoming.hostId !== getDeviceId() && getDeviceId() > incoming.hostId) {
-            diagLog('room:host-conflict', { myId: getDeviceId(), hostId: incoming.hostId });
+          if (!Number.isSafeInteger(incoming.seq)) return;
+          if (isHost && incoming.hostId && deviceId > incoming.hostId) {
+            diagLog('room:host-conflict', { myId: deviceId, hostId: incoming.hostId });
             onConflictRef.current?.();
             return;
           }
-          if (isHost) return;
-          const current = viewRef.current;
-          if (current && incoming.seq <= current.seq) return;
-          applySnapshot(mergeSnapshot(current, incoming, mySeat));
-          markFirstView('public-fallback', incoming.seq);
-          viewReady.current = true;
-          setStatus('playing');
-          setDiagnosticContext({ roomStatus: 'playing', viewReady: true });
-          diagLog('room:sync-fallback', { seq: incoming.seq });
+          if (isHost || !isCurrentSession(incoming.roomSessionId) || incoming.seq <= (confirmedView.current?.seq ?? -1)) return;
+          if (messageKind === 'room-sync' && (!viewRef.current || incoming.seq > viewRef.current.seq)) {
+            applySnapshot(mergeSnapshot(viewRef.current, incoming, mySeat));
+            markFirstView('public-fallback', incoming.seq);
+            setStatus('playing');
+          }
+          // 公共兜底缺少私有键与卡面，不能作为下一份座位增量的基线。
+          transportRef.current?.send('request-view', { seat: mySeat, deviceId });
           return;
         }
         if (!isHost) return;
         if (messageKind === 'action') {
+          const remote = data as Partial<RoomActionEnvelope> | null;
+          if (remote?.actorSeat === mySeat || remote?.deviceId === deviceId) return;
           acceptEnvelope(data);
           return;
         }
         if (messageKind === 'request-view') {
           const current = authoritativeRef.current;
           const request = data && typeof data === 'object'
-            ? data as { deviceId?: string; seat?: Seat }
+            ? data as { deviceId?: string; seat?: Seat; fallback?: boolean }
             : {};
           const requestedSeat = request.deviceId ? deviceSeats.current.get(request.deviceId) : undefined;
-          if (current && requestedSeat !== undefined) sendView(current, requestedSeat, true);
+          if (current && requestedSeat !== undefined) {
+            sendView(current, requestedSeat, true);
+            if (request.fallback) transportRef.current?.send('room-sync', publicSnapshot(current, deviceId));
+          }
         }
       },
       onSeat: (messageKind, data) => {
@@ -619,22 +621,29 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
           }
           const message = reason === 'protocol-mismatch'
             ? '联机协议版本不一致，请双方刷新页面后重新进入房间。'
-            : '联机动作被房主拒绝，已恢复为权威状态。';
+            : reason === 'round-changed'
+              ? '对局已更新，上局操作已取消。'
+              : '联机动作被房主拒绝，已恢复为权威状态。';
           setError(message);
           diagLog('room:protocol-error', { reason });
           return;
         }
+        if (isHost) return;
         if (messageKind === 'view-delta') {
-          const current = viewRef.current;
-          const next = current ? applyViewDelta(current, data as RoomViewDelta) : null;
-          if (!next) {
+          const current = confirmedView.current;
+          const delta = data as RoomViewDelta | null;
+          if (!delta || !isCurrentSession(delta.roomSessionId)) return;
+          if (current && delta.seq <= current.seq) return;
+          const next = current ? applyViewDelta(current, delta) : null;
+          if (!next || next.seq < (viewRef.current?.seq ?? 0)) {
             diagLog('room:delta-gap', {
               current: current?.seq ?? null,
               base: (data as Partial<RoomViewDelta> | null)?.baseSeq ?? null
             });
-            transportRef.current?.send('request-view', { seat: mySeat, deviceId: getDeviceId() });
+            transportRef.current?.send('request-view', { seat: mySeat, deviceId });
             return;
           }
+          confirmedView.current = next;
           viewReady.current = true;
           applySnapshot(next);
           markFirstView('delta', next.seq);
@@ -646,12 +655,13 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
         if (messageKind === 'view-seq') {
           const remoteSeq = data && typeof data === 'object' ? (data as { seq?: number }).seq : undefined;
           if (typeof remoteSeq === 'number' && remoteSeq > (viewRef.current?.seq ?? -1)) {
-            transportRef.current?.send('request-view', { seat: mySeat, deviceId: getDeviceId() });
+            transportRef.current?.send('request-view', { seat: mySeat, deviceId });
           }
           return;
         }
         if (messageKind !== 'view') return;
         const next = data as RoomSnapshot;
+        if (!next || !Number.isSafeInteger(next.seq) || !isCurrentSession(next.roomSessionId)) return;
         // 网络乱序时旧快照可能晚到，无条件覆盖会让界面退回上一帧，
         // 表现为「操作了但画面没跟上 / 同步不出来」。
         const current = viewRef.current;
@@ -659,6 +669,7 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
           diagLog('room:view-stale', { seq: next.seq, current: current.seq });
           return;
         }
+        confirmedView.current = next;
         viewReady.current = true;
         applySnapshot(next);
         markFirstView('full', next.seq);
@@ -672,15 +683,29 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
         setDiagnosticContext({ presence: seats });
         if (metas) {
           const nextMap = new Map<string, Seat>();
-          nextMap.set(getDeviceId(), mySeat);
+          nextMap.set(deviceId, mySeat);
           metas.forEach(item => {
             if (item.deviceId) nextMap.set(item.deviceId, item.seat);
           });
           deviceSeats.current = nextMap;
+          const advertisedSession = !isHost && metas.find(item => item.seat === hostSeat)?.roomSessionId;
+          if (advertisedSession && advertisedSession !== expectedSessionId.current) {
+            expectedSessionId.current = advertisedSession;
+            if (viewRef.current?.roomSessionId !== advertisedSession) {
+              clearPendingActions();
+              viewRef.current = null;
+              confirmedView.current = null;
+              viewReady.current = false;
+              setSnapshot(null);
+              setStatus('connecting');
+              setError(null);
+              transportRef.current?.send('request-view', { seat: mySeat, deviceId });
+            }
+          }
           if (isHost && queuedActions.current.length > 0) {
-            const pending = queuedActions.current;
-            queuedActions.current = [];
-            pending.forEach(item => acceptEnvelope(item.envelope));
+            const ready = queuedActions.current.filter(item => nextMap.has(item.envelope.deviceId));
+            queuedActions.current = queuedActions.current.filter(item => !nextMap.has(item.envelope.deviceId));
+            ready.forEach(item => acceptEnvelope(item.envelope));
           }
         }
         // 两台设备抢到同一座位时，两端都能操作同一方，表现就是「操作权混淆」。
@@ -691,7 +716,7 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
             if (!item.deviceId) return;
             bySeat.set(item.seat, [...(bySeat.get(item.seat) ?? []), item.deviceId]);
           });
-          const mine = getDeviceId();
+          const mine = deviceId;
           const clash = [...bySeat.entries()].find(
             ([, ids]) => new Set(ids).size > 1
           );
@@ -716,7 +741,9 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
           const peerSeat: Seat = mySeat === 0 ? 1 : 0;
           const peer = metas.find(item => item.seat === peerSeat);
           const current = authoritativeRef.current;
-          if (peer?.lobbyLocked && current && !current.picks[peerSeat].locked) {
+          const sameDraft = peer?.themeIds?.length && current &&
+            valuesEqual(current.picks[peerSeat].themeIds, peer.themeIds) && current.draftPools[peerSeat].length > 0;
+          if (peer?.lobbyLocked && sameDraft && !current.picks[peerSeat].locked) {
             const next = reduceRoom(current, {
               type: 'lockLobby',
               seat: peerSeat,
@@ -735,11 +762,17 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
 
     (async () => {
       try {
+        const cached = lastHostSession?.roomId === roomId ? lastHostSession.snapshot : null;
+        const initial = !isHost ? null : cached?.hostSeat === mySeat ? cached : {
+          ...normalizeRoomSnapshot(initialRef.current()),
+          hostId: deviceId,
+          roomSessionId: globalThis.crypto?.randomUUID?.() ?? `${deviceId}:${Date.now()}:${Math.random()}`
+        };
+        if (initial) transport.track({ roomSessionId: initial.roomSessionId });
         await transport.connect();
         if (cancelled) return;
         diagLog('room:transport-ready', { ms: Date.now() - transportStartedAt, kind, isHost });
-        if (isHost) {
-          const initial = normalizeRoomSnapshot(initialRef.current());
+        if (initial) {
           authoritativeRef.current = initial;
           // 先把状态切到 playing，再广播；发送异常也不影响房主进入大厅
           setStatus('playing');
@@ -747,11 +780,12 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
           diagLog('room:host-ready', { seat: mySeat });
           publish(initial, true);
         } else {
-          transport.send('request-view', { seat: mySeat, deviceId: getDeviceId() });
+          transport.send('request-view', { seat: mySeat, deviceId });
           diagLog('room:guest-waiting', { seat: mySeat });
         }
       } catch (err) {
         if (cancelled) return;
+        transport.close();
         const message = err instanceof Error ? err.message : '联机初始化失败';
         setError(message);
         setStatus('error');
@@ -762,56 +796,38 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
 
     return () => {
       cancelled = true;
+      flushPublish();
+      if (isHost && authoritativeRef.current) lastHostSession = { roomId, snapshot: authoritativeRef.current };
       transport.close();
       if (connectionSyncStats.full + connectionSyncStats.delta > 0) {
         diagLog('room:sync-summary', { ...connectionSyncStats });
       }
-      pendingActionMap.forEach(item => {
-        if (item.timer !== null) window.clearTimeout(item.timer);
-      });
-      pendingActionMap.clear();
+      clearPendingActions();
+      queuedActions.current = [];
       transportRef.current = null;
       authoritativeRef.current = null;
     };
-  }, [enabled, isHost, kind, mySeat, publish, acceptEnvelope, applySnapshot, roomId, sendView]);
+  }, [enabled, deviceId, flushPublish, hostSeat, isHost, kind, mySeat, publish, acceptEnvelope, applySnapshot, roomId, sendView]);
 
   // 访客首包可能发得太早，拿到视图前持续重试
   useEffect(() => {
     if (!enabled || !roomId || isHost) return;
     const timer = window.setInterval(() => {
       if (viewReady.current) return;
-      transportRef.current?.send('request-view', { seat: mySeat, deviceId: getDeviceId() });
+      transportRef.current?.send('request-view', { seat: mySeat, deviceId, fallback: true });
     }, 900);
     return () => window.clearInterval(timer);
-  }, [enabled, roomId, isHost, mySeat]);
+  }, [deviceId, enabled, roomId, isHost, mySeat]);
 
-  // 低频公共兜底只负责发现断层；正常操作使用座位增量包，不再持续发送完整视图。
-  // 座位频道任何环节丢包时，访客仍能进大厅、看到双方锁定状态并正常开局
+  // 正常对局只交换序号。缺包的访客才请求座位视图；持续缺首包时可请求裁剪过的大厅状态。
   useEffect(() => {
     if (!enabled || !roomId || !isHost) return;
     const timer = window.setInterval(() => {
-      const current = authoritativeRef.current;
-      if (!current) return;
-      try {
-        transportRef.current?.send('room-sync', publicSnapshot(current));
-      } catch (error) {
-        diagLog('room:sync-error', { message: error instanceof Error ? error.message : String(error) });
-      }
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, [enabled, roomId, isHost]);
-
-  // 房主定期把局面补发给对方：即使 request-view 和首包都丢了，也能在 2.5 秒内自愈
-  useEffect(() => {
-    if (!enabled || !roomId || !isHost) return;
-    const peer: Seat = mySeat === 0 ? 1 : 0;
-    const timer = window.setInterval(() => {
-      const current = authoritativeRef.current;
-      if (!current) return;
-      transportRef.current?.sendTo(peer, 'view-seq', { seq: current.seq });
+      const state = authoritativeRef.current;
+      if (state) transportRef.current?.send('room-seq', { seq: state.seq, hostId: deviceId, roomSessionId: state.roomSessionId });
     }, 2500);
     return () => window.clearInterval(timer);
-  }, [enabled, roomId, isHost, mySeat]);
+  }, [deviceId, enabled, roomId, isHost]);
 
   const sendActionWithRetry = useCallback((envelope: RoomActionEnvelope) => {
     if (pendingActions.current.has(envelope.actionId)) return;
@@ -835,7 +851,7 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
         if (latest.attempts >= delays.length) {
           pendingActions.current.delete(envelope.actionId);
           diagLog('room:action-timeout', { actionId: envelope.actionId, attempts: latest.attempts });
-          transportRef.current?.send('request-view', { seat: mySeat, deviceId: getDeviceId() });
+          transportRef.current?.send('request-view', { seat: mySeat, deviceId });
           return;
         }
         transmit();
@@ -843,17 +859,20 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
     };
 
     transmit();
-  }, [mySeat]);
+  }, [deviceId, mySeat]);
 
-  const dispatch = useCallback(
+  const sendAction = useCallback(
     (action: RoomAction) => {
+      const view = viewRef.current;
+      if (!view?.roomSessionId) return;
       const existingId = actionIds.current.get(action as object);
       const envelope = createActionEnvelope(
         action,
-        getDeviceId(),
+        deviceId,
         mySeat,
-        viewRef.current?.seq ?? authoritativeRef.current?.seq ?? 0,
-        existingId
+        action.type === 'patch' || action.type === 'patchBatch' ? action.baseSeq : view.seq,
+        existingId,
+        view.roomSessionId
       );
       actionIds.current.set(action as object, envelope.actionId);
       if (isHost) {
@@ -862,7 +881,7 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
       }
       sendActionWithRetry(envelope);
     },
-    [acceptEnvelope, isHost, mySeat, sendActionWithRetry]
+    [acceptEnvelope, deviceId, isHost, mySeat, sendActionWithRetry]
   );
 
   // 反序列化结果必须保持引用稳定，否则视图里以共享状态为依赖的 useEffect 会无限重跑
@@ -875,7 +894,7 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
     return value;
   }, []);
   const getVersion = useCallback(
-    () => (viewRef.current?.seq ?? 0) + localVersion.current,
+    () => localVersion.current,
     []
   );
   const subscribe = useCallback((listener: () => void) => {
@@ -884,12 +903,32 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
   }, []);
   const readSnapshot = useCallback(() => viewRef.current, []);
 
-  const patchQueue = useRef<Array<{ key: string; value: unknown }>>([]);
-  const patchTimer = useRef<number | null>(null);
+  const flushPatches = useCallback(() => {
+    const batch = patchQueue.current;
+    patchQueue.current = null;
+    if (!batch) return;
+    const { entries, baseSeq } = batch;
+    if (entries.length === 1) {
+      sendAction({ type: 'patch', ...entries[0], baseSeq, seat: mySeat });
+    } else {
+      sendAction({ type: 'patchBatch', entries, baseSeq, seat: mySeat });
+    }
+  }, [sendAction, mySeat]);
+
+  const dispatch = useCallback((action: RoomAction) => {
+    // 回合和翻牌等操作必须排在同一事件里之前的状态写入之后。
+    flushPatches();
+    sendAction(action);
+  }, [flushPatches, sendAction]);
 
   const patch = useCallback(
     (key: string, value: unknown) => {
       const encoded = serializeValue(value);
+      if (isRestartState(key) && typeof encoded === 'number' && encoded > 0) {
+        flushPatches();
+        sendAction({ type: 'patch', key, value: encoded, seat: mySeat, baseSeq: viewRef.current?.seq ?? 0 });
+        return;
+      }
       const current = viewRef.current;
       // 任务卡由公共四阶段 CardGate 接管，本地不做乐观更新，避免内嵌弹窗抢先显示卡面
       const intercepted = extractCard(value) !== null;
@@ -902,28 +941,28 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
       // 同一帧里的多个 patch 合并成一条消息：斗兽棋一次吃子会写棋盘 / 选中 /
       // 计数 / 队列 / 回合，逐条发送既慢又容易被限流丢掉其中一条，
       // 丢掉「回合」就会出现「棋走了但没换人」。
-      patchQueue.current.push({ key, value: encoded });
-      if (patchTimer.current !== null) return;
-      patchTimer.current = window.setTimeout(() => {
-        patchTimer.current = null;
-        const entries = patchQueue.current;
-        patchQueue.current = [];
-        if (entries.length === 0) return;
-        const baseSeq = viewRef.current?.seq ?? 0;
-        if (entries.length === 1) {
-          dispatch({ type: 'patch', key: entries[0].key, value: entries[0].value, baseSeq, seat: mySeat });
-          return;
-        }
-        dispatch({ type: 'patchBatch', entries, baseSeq, seat: mySeat });
-      }, 0);
+      let queued = patchQueue.current;
+      const prior = queued?.entries.find(entry => entry.key === key);
+      if (queued && ((intercepted && queued.entries.some(entry => extractCard(entry.value))) ||
+        (prior && extractCard(prior.value)))) {
+        // 抽卡是有顺序的事件，不能被同一键后续的清理写入吞掉。
+        flushPatches();
+        queued = null;
+      }
+      if (!queued) {
+        const batch = { baseSeq: viewRef.current?.seq ?? 0, entries: [{ key, value: encoded }] };
+        patchQueue.current = batch;
+        queueMicrotask(() => {
+          if (patchQueue.current === batch) flushPatches();
+        });
+      } else if (prior) {
+        prior.value = encoded;
+      } else {
+        queued.entries.push({ key, value: encoded });
+      }
     },
-    [dispatch, mySeat]
+    [flushPatches, mySeat, sendAction]
   );
-
-  useEffect(() => () => {
-    if (patchTimer.current !== null) window.clearTimeout(patchTimer.current);
-    patchQueue.current = [];
-  }, []);
 
   const runtime = useMemo<ModeRuntimeValue>(
     () => ({ seat: mySeat, roomId: roomId ?? '', authority: isHost, get, patch, subscribe, getVersion, snapshot: readSnapshot, dispatch }),
@@ -931,8 +970,8 @@ export function useSharedRoom(input: SharedRoomInput): SharedRoomResult {
   );
 
   const requestView = useCallback(() => {
-    transportRef.current?.send('request-view', { seat: mySeat, deviceId: getDeviceId() });
-  }, [mySeat]);
+    transportRef.current?.send('request-view', { seat: mySeat, deviceId });
+  }, [deviceId, mySeat]);
 
   const announce = useCallback((meta: Record<string, unknown>) => {
     transportRef.current?.track(meta);

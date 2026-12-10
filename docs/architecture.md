@@ -13,7 +13,7 @@ src/
     registry.ts       玩法注册表（23 条）、免卡包玩法、回合锁前缀、玩法→turn 键映射
     room.ts           唯一对局 reducer：patch / 抽卡 / 大厅 / 回合 / 重开
     cards.ts          抽卡四阶段、extractCard（识别各玩法内嵌任务卡）、viewFor 裁剪
-    ModeRuntime.tsx   useModeState / useMyTurn / useModeAuthority / useDeckSeed
+    ModeRuntime.ts    useModeState / useMyTurn / useModeAuthority / useDeckSeed
     lobby.ts          双方卡包合并去重
     identity.ts       性别 → 座位 / 先手 / 主题包归属
     modeRules.ts      同屏与联机共用的落格、Bingo、扫雷任务构造函数
@@ -95,10 +95,11 @@ App.enterOnline(mode)
 
 ## 消息可靠性
 
-- 上行：同一帧多个 `patch` 合并成一条 `patchBatch`；下行：32ms 窗口合并后广播。
+- 同一次操作的状态写入在微任务中合并；掷骰、确认等操作由房主裁决后立即发布。
 - 频道未 `SUBSCRIBED` 前的座位消息先入队，订阅后补发。
-- 房主每 1.5 秒补发一次公共快照（`room-sync`，卡面置空），座位频道丢包也能自愈。
-- 收到 `seq` 更小的旧快照直接丢弃（`room:view-stale`）。
+- 正常对局只下发变化的字段，房主每 2.5 秒广播序号。访客发现缺包后请求完整座位视图。
+- 同一会话内，较小的 `seq` 会被丢弃。房主重新开房时，Presence 提供新会话标识，访客切换至新局。
+- 访客刷新可重新加入尚在运行的对局。房主整页刷新后重新开局，同一次页面内的断线重连保留权威状态。
 - Presence 用**设备号**作 key（不是座位号），才能发现「两台设备抢同一座位」。
 
 ## 长对局的状态与存档（双人剧本杀）

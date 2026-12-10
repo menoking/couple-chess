@@ -4,8 +4,10 @@
 
 ## 本地开发
 
+使用 Node.js 22.12+ 或 Node.js 24 LTS。
+
 ```bash
-npm install
+npm ci
 npm run dev        # http://localhost:5173
 ```
 
@@ -17,9 +19,6 @@ netstat -ano | grep ":5173"     # 找 PID
 npm run dev
 curl -s -o /dev/null -w "%{http_code}" http://localhost:5173/
 ```
-
-> **不要用 `npm run dev -- --host 127.0.0.1`**：当前 Vite 5.4.8 在这个参数下会漏注入
-> `__WS_TOKEN__`，浏览器报 `__WS_TOKEN__ is not defined` 并白屏。默认 `npm run dev` 即可。
 
 ## 环境变量（可选）
 
@@ -34,14 +33,13 @@ VITE_SUPABASE_ANON_KEY=eyJ...                     # 用 Publishable / anon key
 
 ## 云端一次性配置（要做联机才需要）
 
-1. Supabase 新建项目；
-2. SQL Editor 整段执行 `supabase/fix-cloud.sql`（幂等，可重复执行；全新项目也可用 `supabase/schema.sql`）
-   —— 这一步只影响**题库跨设备同步**，不执行也能双设备联机；
-3. `Authentication → Sign In / Providers → Email`：**关闭 Confirm email**
-   （账号用的是 `用户名@cfc.local` 这种虚拟邮箱，收不到验证信）；
-4. Vercel → Settings → Environment Variables 填上面两个变量（勾 Production）→ **Redeploy**。
+1. 在 Supabase 项目的 SQL Editor 整段执行 `supabase/fix-cloud.sql`。全新项目也可以执行 `supabase/schema.sql`。两个脚本均可重复运行，会同时配置题库表和 Realtime 的账号权限。
+2. 现有部署先执行 SQL，再发布前端，让两台设备刷新。新版大厅、对局和座位频道均使用 private channel，只允许当前账号访问其小屋。旧版公开频道与新版私有频道相互独立。
+3. 在 Realtime Settings 关闭 **Allow public access**，并检查已有的 `realtime.messages` 自定义策略，移除与当前项目不符的全员广播授权。
+4. 在 Authentication 的 Email provider 中关闭 Confirm email。当前账户使用虚拟邮箱。
+5. 在 Vercel 设置两个 `VITE_SUPABASE_*` 变量并重新部署。
 
-内置测试账号：登录面板里一键按钮 **test / test1234**（首次点击自动创建）。
+`?sandbox=1` 使用独立的本地存档。测试联机使用连接本机 Supabase 的开发构建，登录会话也独立。可设置 `VITE_CFC_TEST_USERNAME` 和 `VITE_CFC_TEST_PASSWORD` 启用测试登录。如果曾在云项目创建旧版公共测试账号，上线时在 Supabase Authentication 中停用该账号或轮换密码并清退已有会话。
 
 ## 仓库与远程
 
@@ -76,7 +74,7 @@ npm run build      # 产物 dist/
 
 ## 构建标识（很重要）
 
-`src/cloud/diagnostics.ts` 里的 `BUILD_TAG`（当前 `rules-20261121-1`）。
+`src/cloud/diagnostics.ts` 里的 `BUILD_TAG`（当前本地构建为 `online-fast-20261210-1`）。
 **每次发布前把它和 README 一起改一个值**，否则手机端无法判断自己加载的是不是新版本。
 
 判读方式：打开 ☁️ 面板 → 诊断行第一项就是构建标识。

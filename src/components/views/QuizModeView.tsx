@@ -44,7 +44,7 @@ function QuizGame({ players, onExit }: { players: Player[]; onExit: () => void }
   const [round, setRound] = useModeState('QuizModeView.round', 0);
   // 自己的答案按座位隔离：对方拿不到，联机时同一台设备也替不了对方答
   const [myPick, setMyPick] = useModeState<{ round: number; value: number } | null>(
-    'QuizModeView.myPick',
+    'QuizModeView.sealed',
     null,
     'seat'
   );
@@ -69,7 +69,6 @@ function QuizGame({ players, onExit }: { players: Player[]; onExit: () => void }
   const pick = (optionIndex: number) => {
     if (roundReveal || iSubmitted) return;
     if (online) {
-      setMyPick({ round, value: optionIndex });
       // 答案只交给房主，对方看不到；双方都提交后 reducer 一次性公开
       runtime.dispatch({ type: 'sealSubmit', scope: 'QuizModeView', seat: mySeat, round, value: optionIndex });
       return;
@@ -87,12 +86,12 @@ function QuizGame({ players, onExit }: { players: Player[]; onExit: () => void }
 
   // 揭晓后计分（房主做一次，两端看到同一个结果）
   useEffect(() => {
-    if (!authority || !roundReveal) return;
+    if (online || !authority || !roundReveal) return;
     if (scoredRef.current === round) return;
     scoredRef.current = round;
     const [a, b] = roundReveal.values;
     if (a !== null && a === b) setMatches(value => value + 1);
-  }, [authority, roundReveal, round, setMatches]);
+  }, [online, authority, roundReveal, round, setMatches]);
 
   const next = () => {
     setRevealed(null);

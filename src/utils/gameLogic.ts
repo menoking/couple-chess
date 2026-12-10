@@ -133,8 +133,9 @@ export function revealMineBoard(
   index: number,
   seat: 0 | 1
 ): MineBoardReveal | null {
-  if (input.length !== MINE_TILES_COUNT || index < 0 || index >= input.length) return null;
+  if (input.length !== MINE_TILES_COUNT || !Number.isInteger(index) || index < 0 || index >= input.length) return null;
   if (input[index].revealed || input[index].flaggedBy !== null) return null;
+  if (input.every(tile => tile.type === 'bomb' || tile.revealed)) return null;
 
   let board = hydrateMineBoard(input);
   const isFirstMove = !board.some(tile => tile.revealed);
@@ -162,7 +163,7 @@ export function revealMineBoard(
       const current = queue.shift()!;
       for (const neighbor of mineNeighborIndices(current)) {
         const tile = board[neighbor];
-        if (!tile || tile.type === 'bomb' || tile.flaggedBy !== null || revealSet.has(neighbor)) continue;
+        if (!tile || tile.revealed || tile.type === 'bomb' || tile.flaggedBy !== null || revealSet.has(neighbor)) continue;
         revealSet.add(neighbor);
         if (tile.adjacentMines === 0) queue.push(neighbor);
       }
@@ -182,7 +183,7 @@ export function toggleMineFlag(
   index: number,
   seat: 0 | 1
 ): MineTile[] | null {
-  if (input.length !== MINE_TILES_COUNT || index < 0 || index >= input.length) return null;
+  if (input.length !== MINE_TILES_COUNT || !Number.isInteger(index) || index < 0 || index >= input.length) return null;
   const board = hydrateMineBoard(input);
   const tile = board[index];
   if (tile.revealed || board.every(item => item.type === 'bomb' || item.revealed)) return null;

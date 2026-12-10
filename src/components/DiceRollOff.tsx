@@ -3,6 +3,7 @@ import { useModeRuntime, useModeState } from '../rules/ModeRuntime';
 import { Dices, User, UserRound } from 'lucide-react';
 import { Player } from '../types';
 import { Dice } from './Dice';
+import { motionDelay } from './motion';
 
 interface DiceRollOffProps {
   /** 参与比点的玩家（取前两位） */
@@ -16,7 +17,7 @@ interface DiceRollOffProps {
   onComplete: (winnerId: number) => void;
 }
 
-const ROLL_DURATION = 900;
+type SeatRoll = { round: number; value: number } | null;
 
 /**
  * 开局权骰子模块：双方各掷一次，点数大者获得后续选择权。
@@ -34,13 +35,13 @@ export function DiceRollOff({
   const runtime = useModeRuntime();
   // 联机时只能掷自己的骰子、只有赢家能确认；同屏（null）不限制
   const mySeat = runtime?.seat ?? null;
-  const emptyRolls = () => Object.fromEntries(duo.map(player => [player.id, null])) as Record<number, number | null>;
-  // 掷骰结果必须进共享状态，否则对方要点自己那边的骰子才能看到
-  const [rolls, setRolls] = useModeState<Record<number, number | null>>(`${stateKey}.diceRolls`, emptyRolls);
-  const [rollingId, setRollingId] = useModeState<number | null>(`${stateKey}.diceRollingId`, null);
-  const [tie, setTie] = useModeState(`${stateKey}.diceTie`, false);
-  const rollsRef = useRef(rolls);
-  rollsRef.current = rolls;
+  const [round, setRound] = useModeState(`${stateKey}.diceRound`, 0);
+  const legacy = runtime?.get(`${stateKey}.diceRolls`) as Record<number, number | null> | undefined;
+  const oldRoll = (id: number): SeatRoll => typeof legacy?.[id] === 'number' ? { round: 0, value: legacy[id] } : null;
+  const [first, setFirst] = useModeState<SeatRoll>(`${stateKey}.die.0`, () => oldRoll(0));
+  const [second, setSecond] = useModeState<SeatRoll>(`${stateKey}.die.1`, () => oldRoll(1));
+  const rolls = [first, second].map(entry => entry?.round === round ? entry.value : null);
+  const [rollingId, setRollingId] = useState<number | null>(null);
   const timerRef = useRef<number | null>(null);
   // 确认先手后，若 1.8 秒还没进入游戏（组件未卸载），自动重发，最多 3 次。
   // 只发一次的话，这一包丢了就永远停在掷骰页。
@@ -76,30 +77,23 @@ export function DiceRollOff({
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
   }, []);
 
-  const bothRolled = duo.every(player => rolls[player.id] !== null);
-  const winner = bothRolled && !tie
-    ? ((rolls[duo[0].id] ?? 0) > (rolls[duo[1].id] ?? 0) ? duo[0] : duo[1])
-    : null;
+  const bothRolled = duo.length === 2 && rolls[0] !== null && rolls[1] !== null;
+  const tie = bothRolled && rolls[0] === rolls[1];
+  const winner = bothRolled && !tie ? duo[(rolls[0] ?? 0) > (rolls[1] ?? 0) ? 0 : 1] : null;
 
   const roll = (id: number) => {
     if (mySeat !== null && mySeat !== id) return;
-    if (rollingId !== null) return;
-    setRollingId(id);
-    timerRef.current = window.setTimeout(() => {
-      const value = Math.floor(Math.random() * 6) + 1;
-      const nextRolls = { ...rollsRef.current, [id]: value };
-      setRolls(nextRolls);
-      setRollingId(null);
-      const a = nextRolls[duo[0].id];
-      const b = nextRolls[duo[1].id];
-      setTie(a !== null && b !== null && a === b);
-    }, ROLL_DURATION);
+    if (rolls[id] != null || rollingId !== null) return;
+    const write = id === 0 ? setFirst : setSecond;
+    write({ round, value: Math.floor(Math.random() * 6) + 1 });
+    const duration = motionDelay(300);
+    if (duration > 0) {
+      setRollingId(id);
+      timerRef.current = window.setTimeout(() => setRollingId(null), duration);
+    }
   };
 
-  const resetRolls = () => {
-    setRolls(emptyRolls());
-    setTie(false);
-  };
+  const resetRolls = () => setRound(round + 1);
 
   return (
     <div className="space-y-4">
@@ -135,6 +129,7 @@ export function DiceRollOff({
                 {!hasRolled && !isRolling ? (
                   <button
                     type="button"
+                    aria-label={`为${player.name}掷骰`}
                     onClick={() => roll(player.id)}
                     disabled={!canRoll}
                     className={`ios-btn flex h-16 w-16 flex-col items-center justify-center rounded-2xl border-2 border-dashed text-xl font-bold transition-colors ${
@@ -164,7 +159,7 @@ export function DiceRollOff({
         </div>
       )}
 
-      {tie && (
+      {tie && rollingId === null && (
         <div className="space-y-3">
           <div className="rounded-2xl border border-[#FF9F0A]/30 bg-[#FF9F0A]/10 p-3 text-center text-sm font-bold text-[#FFB340]">
             双方点数相同，重掷一次
@@ -179,7 +174,7 @@ export function DiceRollOff({
         </div>
       )}
 
-      {winner && (
+      {winner && rollingId === null && (
         <div className="space-y-3">
           <div className="rounded-2xl border border-white/15 bg-white/[0.08] p-3 text-center text-sm font-bold text-white">
             <span style={{ color: winner.color }}>{winner.name}</span> 点数更大，获得选择权

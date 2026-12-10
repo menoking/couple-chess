@@ -29,6 +29,11 @@ export function isThemeAllowed(theme: Theme, role: Player['role'], mode: ThemeMo
   return isThemeAllowedForRole(theme, role) && isThemeAllowedForMode(theme, mode);
 }
 
+export function recommendedStartTheme(available: readonly Theme[]): Theme | undefined {
+  return available.find(theme => theme.id === 'sweet') ??
+    available.find(theme => theme.tags.some(tag => tag.kind === 'special' && tag.level === 1));
+}
+
 /**
  * 从主题里抽一张任务。
  *

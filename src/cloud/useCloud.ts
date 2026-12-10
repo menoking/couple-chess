@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { SupabaseClient, User } from '@supabase/supabase-js';
-import { cloudConfigured, supabase } from './client';
+import type { User } from '@supabase/supabase-js';
+import { cloudConfigured, hasSavedSession, isLocalCloudSandbox, loadCloudClient, supabase } from './client';
 import { SpaceInfo } from './types';
 import { diagLog } from './diagnostics';
 import { resetLocalState } from '../utils/localStorage';
 
 const FAKE_MAIL_DOMAIN = 'cfc.local';
 
-export const TEST_ACCOUNT = { username: 'test', password: 'test1234' };
+// 本机开发沙盒可使用开发者提供的测试账号，生产包不内置凭据。
+export const TEST_ACCOUNT = import.meta.env.DEV && isLocalCloudSandbox &&
+  import.meta.env.VITE_CFC_TEST_USERNAME && import.meta.env.VITE_CFC_TEST_PASSWORD
+  ? { username: String(import.meta.env.VITE_CFC_TEST_USERNAME), password: String(import.meta.env.VITE_CFC_TEST_PASSWORD) }
+  : null;
 
 export function toAuthEmail(username: string): string {
   return `${username.trim().toLowerCase()}@${FAKE_MAIL_DOMAIN}`;
@@ -66,45 +70,12 @@ export function friendlyAuthError(message: string): string {
   return message;
 }
 
-/**
- * 旧版小屋是随机 uuid，题库存在那一行。升级后把它搬到「账号 ID」这一行，避免丢数据。
- * 全程 best effort：旧表结构坏了、权限不足都直接跳过，绝不阻塞联机。
- */
-async function migrateLegacyThemes(client: SupabaseClient, user: User): Promise<void> {
-  try {
-    const { data: oldSpaces } = await client.from('spaces').select('id').eq('created_by', user.id);
-    const legacy = (oldSpaces ?? []).find(row => row.id !== user.id);
-    if (!legacy) return;
-
-    const { data: target } = await client
-      .from('space_data')
-      .select('themes')
-      .eq('space_id', user.id)
-      .maybeSingle();
-    if (target?.themes) return;
-
-    const { data: source } = await client
-      .from('space_data')
-      .select('themes, updated_at')
-      .eq('space_id', legacy.id)
-      .maybeSingle();
-    if (!source?.themes) return;
-
-    await client.from('space_data').upsert({
-      space_id: user.id,
-      themes: source.themes,
-      updated_at: source.updated_at
-    });
-  } catch {
-    // 旧数据结构不可用时，本地题库会由 useCloudSync 自动推成基线
-  }
-}
-
-export function useCloud() {
+export function useCloud(panelOpen: boolean) {
   const [user, setUser] = useState<User | null>(null);
   const [spaceId, setSpaceId] = useState<string | null>(null);
   const [spaceName, setSpaceName] = useState('我们');
-  const [loading, setLoading] = useState(cloudConfigured);
+  const [clientRequested, setClientRequested] = useState(hasSavedSession);
+  const [loading, setLoading] = useState(clientRequested);
   const [error, setError] = useState<string | null>(null);
   const [syncNonce, setSyncNonce] = useState(0);
   const preparedRef = useRef<string | null>(null);
@@ -125,63 +96,58 @@ export function useCloud() {
     setSpaceName(name.trim() || usernameOf(authUser));
     setError(null);
     diagLog('space:ready', { spaceId: id.slice(0, 8) });
-    if (supabase) void migrateLegacyThemes(supabase, authUser);
   }, []);
 
   useEffect(() => {
-    if (!cloudConfigured || !supabase) {
-      setLoading(false);
-      return;
-    }
-
-    let cancelled = false;
-    const client = supabase;
-
-    void (async () => {
-      try {
-        const { data, error: sessionError } = await client.auth.getSession();
-        if (sessionError) throw sessionError;
-        if (cancelled) return;
-        const nextUser = data.session?.user ?? null;
-        diagLog('auth:getSession', { user: Boolean(nextUser), username: nextUser?.user_metadata?.username ?? null });
-        setUser(nextUser);
-        if (nextUser) ensureSpace(nextUser, (nextUser.user_metadata?.username as string) || '');
-      } catch (err) {
-        diagLog('auth:getSession-error', { message: err instanceof Error ? err.message : String(err) });
-        if (!cancelled) setError(friendlyAuthError(err instanceof Error ? err.message : '读取登录状态失败'));
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    })();
-
-    const { data: subscription } = client.auth.onAuthStateChange((_event, session) => {
-      const nextUser = session?.user ?? null;
-      diagLog('auth:event', { event: _event, user: Boolean(nextUser) });
-      setUser(nextUser);
-      if (nextUser) {
-        // 这里以前是 void ensureSpace(...) 且没有 catch，数据库报错会被静默吞掉，
-        // 手机上就表现为「正在初始化小屋…」永远不结束。
-        try {
-          ensureSpace(nextUser, (nextUser.user_metadata?.username as string) || '');
-        } catch (err) {
-          setError(friendlyAuthError(err instanceof Error ? err.message : '初始化小屋失败'));
-        }
-      } else {
-        preparedRef.current = null;
-        setSpaceId(null);
-      }
-    });
-
-    return () => {
-      cancelled = true;
-      subscription.subscription.unsubscribe();
+    if (!cloudConfigured) return;
+    const onStorage = () => {
+      if (hasSavedSession()) setClientRequested(true);
     };
-  }, [ensureSpace]);
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
+
+  useEffect(() => {
+    if (panelOpen) setClientRequested(true);
+  }, [panelOpen]);
+
+  useEffect(() => {
+    if (!cloudConfigured || !clientRequested) return;
+    let active = true;
+    let unsubscribe: (() => void) | undefined;
+    void loadCloudClient().then(client => {
+      if (!active) return;
+      const { data } = client.auth.onAuthStateChange((event, session) => {
+        if (!active) return;
+        const account = session?.user ?? null;
+        diagLog('auth:event', { event, user: Boolean(account) });
+        setUser(account);
+        if (account) {
+          ensureSpace(account, usernameOf(account));
+        } else {
+          preparedRef.current = null;
+          setSpaceId(null);
+        }
+        setLoading(false);
+      });
+      unsubscribe = () => data.subscription.unsubscribe();
+    }).catch(err => {
+      if (!active) return;
+      setError(friendlyAuthError(err instanceof Error ? err.message : '读取登录状态失败'));
+      setLoading(false);
+      setClientRequested(false);
+    });
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, [clientRequested, ensureSpace]);
 
   const signUp = useCallback(async (name: string, password: string) => {
-    if (!supabase) throw new Error('云服务未配置');
+    setClientRequested(true);
+    const client = await loadCloudClient();
     setError(null);
-    const { data, error: signUpError } = await supabase.auth.signUp({
+    const { data, error: signUpError } = await client.auth.signUp({
       email: toAuthEmail(name),
       password,
       options: { data: { username: name.trim() } }
@@ -200,9 +166,10 @@ export function useCloud() {
   }, [ensureSpace]);
 
   const signIn = useCallback(async (name: string, password: string) => {
-    if (!supabase) throw new Error('云服务未配置');
+    setClientRequested(true);
+    const client = await loadCloudClient();
     setError(null);
-    const { data, error: signInError } = await supabase.auth.signInWithPassword({
+    const { data, error: signInError } = await client.auth.signInWithPassword({
       email: toAuthEmail(name),
       password
     });
@@ -217,9 +184,11 @@ export function useCloud() {
 
   /** 一键测试账号：优先登录，只有「账号不存在」时才自动注册 */
   const signInTest = useCallback(async () => {
-    if (!supabase) throw new Error('云服务未配置');
+    if (!TEST_ACCOUNT) throw new Error('仅本机开发沙盒可使用测试账号');
+    setClientRequested(true);
+    const client = await loadCloudClient();
     setError(null);
-    const { data, error: signInError } = await supabase.auth.signInWithPassword({
+    const { data, error: signInError } = await client.auth.signInWithPassword({
       email: toAuthEmail(TEST_ACCOUNT.username),
       password: TEST_ACCOUNT.password
     });
@@ -233,7 +202,7 @@ export function useCloud() {
       throw new Error(friendlyAuthError(signInError.message));
     }
 
-    const { data: signUpData, error: signUpError } = await supabase.auth.signUp({
+    const { data: signUpData, error: signUpError } = await client.auth.signUp({
       email: toAuthEmail(TEST_ACCOUNT.username),
       password: TEST_ACCOUNT.password,
       options: { data: { username: TEST_ACCOUNT.username } }
@@ -253,7 +222,8 @@ export function useCloud() {
 
   const signOut = useCallback(async () => {
     if (!supabase) return;
-    await supabase.auth.signOut();
+    const { error: signOutError } = await supabase.auth.signOut();
+    if (signOutError) throw new Error(friendlyAuthError(signOutError.message));
     // 退出时清掉本地对局数据，避免下一个账号串数据
     resetLocalState();
     preparedRef.current = null;
@@ -269,7 +239,7 @@ export function useCloud() {
     configured: cloudConfigured,
     user,
     username,
-    isTestAccount: username === TEST_ACCOUNT.username,
+    isTestAccount: TEST_ACCOUNT !== null && username === TEST_ACCOUNT.username,
     space,
     loading,
     error,

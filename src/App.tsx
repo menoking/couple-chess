@@ -1,47 +1,44 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { Cloud, Github, Moon, Sun } from 'lucide-react';
 import { useGameState } from './hooks/useGameState';
 import { GameMode, MineTaskChoice, TaskEventData, ThemeMode } from './types';
 import { HomeView } from './components/views/HomeView';
-import { GameView } from './components/views/GameView';
-import { CardModeView } from './components/views/CardModeView';
-import { MineModeView } from './components/views/MineModeView';
-import { PoseModeView } from './components/views/PoseModeView';
-import { RouletteModeView } from './components/views/RouletteModeView';
-import { BingoModeView } from './components/views/BingoModeView';
-import { QuizModeView } from './components/views/QuizModeView';
-import { MemoryModeView } from './components/views/MemoryModeView';
-import { TimedModeView } from './components/views/TimedModeView';
-import { StoryModeView } from './components/views/StoryModeView';
-import { SurvivalModeView } from './components/views/SurvivalModeView';
-import { TerritoryModeView } from './components/views/TerritoryModeView';
-import { AuctionModeView } from './components/views/AuctionModeView';
-import { GridChessModeView } from './components/views/GridChessModeView';
-import { TruthDareModeView } from './components/views/TruthDareModeView';
-import { GambleModeView } from './components/views/GambleModeView';
-import { EdgeModeView } from './components/views/EdgeModeView';
-import { RoleplayModeView } from './components/views/RoleplayModeView';
-import { JubenshaModeView } from './components/views/JubenshaModeView';
-import { SudokuModeView } from './components/views/SudokuModeView';
-import { GoModeView } from './components/views/GoModeView';
-import { BluffDiceModeView } from './components/views/BluffDiceModeView';
-import { JungleModeView } from './components/views/JungleModeView';
-import { ThemesView } from './components/views/ThemesView';
+import {
+  preloadMode,
+  GameView,
+  CardModeView,
+  MineModeView,
+  PoseModeView,
+  RouletteModeView,
+  BingoModeView,
+  QuizModeView,
+  MemoryModeView,
+  TimedModeView,
+  StoryModeView,
+  SurvivalModeView,
+  TerritoryModeView,
+  AuctionModeView,
+  GridChessModeView,
+  TruthDareModeView,
+  GambleModeView,
+  EdgeModeView,
+  RoleplayModeView,
+  JubenshaModeView,
+  SudokuModeView,
+  GoModeView,
+  BluffDiceModeView,
+  JungleModeView,
+} from './lazyViews';
 import { ThemeSelectorModal } from './components/modals/ThemeSelectorModal';
 import { TaskCardModal } from './components/modals/TaskCardModal';
 import { MineBombChoiceModal } from './components/modals/MineBombChoiceModal';
 import { PoseCardModal } from './components/modals/PoseCardModal';
 import { WinModal } from './components/modals/WinModal';
 import { BottomNav } from './components/BottomNav';
-import { ThemeCreateModal } from './components/modals/ThemeCreateModal';
-import { ThemeEditorModal } from './components/modals/ThemeEditorModal';
-import { AiImportModal } from './components/modals/AiImportModal';
 import { useCloud } from './cloud/useCloud';
 import { useCloudSync } from './cloud/useCloudSync';
-import { CloudPanel } from './cloud/CloudPanel';
-import { OnlineStage } from './cloud/OnlineStage';
 import { cloudConfigured } from './cloud/client';
-import { enterOnlineRoom, leaveOnlineRoom, roomIdOf, startRoomHeartbeat, subscribeSpaceRooms, RoomAnnounce } from './cloud/rooms';
+import { enterOnlineRoom, leaveOnlineRoom, startRoomHeartbeat, subscribeSpaceRooms, RoomAnnounce } from './cloud/rooms';
 import { clearRoomSnapshot } from './cloud/useSharedRoom';
 import type { Role, Seat } from './rules/types';
 import { roleOfSeat } from './rules/identity';
@@ -49,6 +46,22 @@ import { MODE_LABEL, themeModeOfGame } from './rules/registry';
 import { setDiagnosticContext, diagLog } from './cloud/diagnostics';
 import { getDeviceId } from './cloud/device';
 import { isSandbox } from './utils/localStorage';
+
+const ThemesView = lazy(() => import('./components/views/ThemesView').then(m => ({ default: m.ThemesView })));
+const ThemeCreateModal = lazy(() => import('./components/modals/ThemeCreateModal').then(m => ({ default: m.ThemeCreateModal })));
+const ThemeEditorModal = lazy(() => import('./components/modals/ThemeEditorModal').then(m => ({ default: m.ThemeEditorModal })));
+const AiImportModal = lazy(() => import('./components/modals/AiImportModal').then(m => ({ default: m.AiImportModal })));
+const CloudPanel = lazy(() => import('./cloud/CloudPanel').then(m => ({ default: m.CloudPanel })));
+const loadOnlineStage = () => import('./cloud/OnlineStage').then(m => ({ default: m.OnlineStage }));
+const OnlineStage = lazy(loadOnlineStage);
+
+function LoadingView() {
+  return (
+    <div role="status" className="fixed inset-0 z-[140] grid place-items-center bg-black/90 text-sm text-white">
+      正在加载…
+    </div>
+  );
+}
 
 interface OnlineSession {
   roomId: string;
@@ -60,24 +73,6 @@ interface OnlineSession {
   myRole: Role;
   hostRole: Role;
 }
-
-/** 需要双方选择“抽卡”类主题的玩法。 */
-const CARD_THEME_MODES = new Set<GameMode>([
-  'card',
-  'roulette',
-  'bingo',
-  'memory',
-  'timed',
-  'survival',
-  'territory',
-  'auction',
-  'gridchess',
-  'trutndare',
-  'sudoku',
-  'go',
-  'bluff',
-  'jungle'
-]);
 
 /** 无文字的 ♂ / ♀ 滑动开关，靠颜色和滑块表达当前性别 */
 function RoleSwitch({
@@ -169,18 +164,25 @@ function App() {
   };
 
   const [cloudOpen, setCloudOpen] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const pendingEntry = useRef(false);
   const [onlineSession, setOnlineSession] = useState<OnlineSession | null>(null);
   const [remoteRoom, setRemoteRoom] = useState<RoomAnnounce | null>(null);
   const remoteRoomAt = useRef(0);
   const [onlineNotice, setOnlineNotice] = useState<{ text: string; ok: boolean } | null>(null);
-  const cloud = useCloud();
+  const cloud = useCloud(cloudOpen);
+  const activeSpace = useRef(cloud.space?.id);
+  activeSpace.current = cloud.space?.id;
 
   const showOnlineNotice = (text: string, ok = false) => {
     setOnlineNotice({ text, ok });
-    window.setTimeout(() => {
-      setOnlineNotice(current => (current?.text === text ? null : current));
-    }, 5000);
   };
+
+  useEffect(() => {
+    if (!onlineNotice) return;
+    const timer = window.setTimeout(() => setOnlineNotice(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [onlineNotice]);
 
   const {
     state,
@@ -207,15 +209,19 @@ function App() {
     setIsRolling,
     checkTile,
     resolveTask,
+    setPendingTask: setTaskData,
+    setPendingMineChoice: setIsMineBombChoiceOpen,
+    setPendingPose: setPoseImageSrc,
+    setBoardWinner: setWinnerId,
     resetGame
   } = useGameState();
 
   const [isThemeModalOpen, setIsThemeModalOpen] = useState(false);
   const [selectedPlayerId, setSelectedPlayerId] = useState<number>(0);
-  const [taskData, setTaskData] = useState<TaskEventData | null>(null);
-  const [isMineBombChoiceOpen, setIsMineBombChoiceOpen] = useState(false);
-  const [poseImageSrc, setPoseImageSrc] = useState<string | null>(null);
-  const [winnerId, setWinnerId] = useState<number | null>(null);
+  const taskData = state.pendingTask ?? null;
+  const isMineBombChoiceOpen = state.pendingMineChoice ?? false;
+  const poseImageSrc = state.pendingPose ?? null;
+  const winnerId = state.boardWinner ?? null;
   const [isCreateThemeModalOpen, setIsCreateThemeModalOpen] = useState(false);
   const [editingThemeId, setEditingThemeId] = useState<string | null>(null);
   const [aiImportThemeId, setAiImportThemeId] = useState<string | null>(null);
@@ -239,13 +245,15 @@ function App() {
   );
 
   const startLocalGame = () => {
+    if (pendingEntry.current) return;
+    preloadMode(state.gameMode);
     const success = startGame();
     if (!success) {
       if (state.gameMode === 'mine') {
         alert('请为双方选择支持“扫雷主题”的任务包，并确保题库里有支持“扫雷真心话”和“扫雷大冒险”的主题');
         return;
       }
-      if (CARD_THEME_MODES.has(state.gameMode)) {
+      if (themeModeOfGame(state.gameMode) === 'card') {
         alert('请先为双方选择支持抽卡的任务包');
         return;
       }
@@ -253,8 +261,9 @@ function App() {
     }
   };
 
-  /** 登录态 = 联机态：24 个玩法一律自动开房；未登录则完全照旧单机同屏。 */
+  /** 主按钮在登录后自动进房；需要同屏时可使用独立入口。 */
   const handleStartGame = () => {
+    if (cloud.loading || pendingEntry.current) return;
     if (cloud.space) {
       setDiagnosticContext({ lastStart: { at: Date.now(), branch: '自动联机', reason: '已登录，全部玩法走双设备房间' } });
       diagLog('start:online', { gameMode: state.gameMode, spaceId: cloud.space.id.slice(0, 8), myRole });
@@ -267,29 +276,40 @@ function App() {
     startLocalGame();
   };
 
-  const enterOnline = async (mode: GameMode, keepSnapshot = false) => {
+  const enterOnline = async (mode: GameMode, keepSnapshot = false, takeOver = false) => {
     if (!cloud.space) {
       diagLog('enter:abort', { reason: 'cloud.space 为空' });
       return;
     }
-    // 主动点「开始」= 新一局，清掉上次的快照；重连/让位时保留
-    if (!keepSnapshot) clearRoomSnapshot(roomIdOf(cloud.space.id, mode));
-    diagLog('enter:begin', { mode, spaceId: cloud.space.id.slice(0, 8), myRole });
+    if (pendingEntry.current) return;
+    const spaceId = cloud.space.id;
+    const role = keepSnapshot && onlineSession?.mode === mode ? onlineSession.myRole : myRole;
+    pendingEntry.current = true;
+    setConnecting(true);
+    void loadOnlineStage().catch(() => {});
+    preloadMode(mode, true);
+    diagLog('enter:begin', { mode, spaceId: cloud.space.id.slice(0, 8), role });
     showOnlineNotice('正在连接房间…', true);
     try {
-      const ticket = await enterOnlineRoom(cloud.space, mode, myRole);
-      if (!ticket) {
-        diagLog('enter:null', { reason: 'enterOnlineRoom 返回 null' });
+      const ticket = await enterOnlineRoom(cloud.space, mode, role, takeOver);
+      if (activeSpace.current !== spaceId) {
+        if (ticket) await leaveOnlineRoom(ticket.roomId);
         return;
       }
-      const flipped = ticket.myRole !== myRole;
+      if (!ticket) {
+        diagLog('enter:null', { reason: 'enterOnlineRoom 返回 null' });
+        showOnlineNotice('暂时无法进入房间，请重试');
+        return;
+      }
+      if (!keepSnapshot && ticket.isHost) clearRoomSnapshot(ticket.roomId);
+      const flipped = ticket.myRole !== role;
       diagLog('enter:ok', {
         roomId: ticket.roomId.slice(-8),
         isHost: ticket.isHost,
         mySeat: ticket.mySeat,
         hostSeat: ticket.hostSeat,
         effectiveRole: ticket.myRole,
-        flipped
+        flipped, takeOver
       });
       setOnlineSession({
         roomId: ticket.roomId,
@@ -303,7 +323,7 @@ function App() {
       });
       setRemoteRoom(null);
       showOnlineNotice(
-        flipped
+        takeOver && ticket.isHost ? '已接管房间，你现在是房主' : flipped
           ? '两台设备选了同一性别，你已自动调整为另一方'
           : ticket.isHost
             ? '房间已开好，对方点同一玩法就会自动进来'
@@ -312,14 +332,17 @@ function App() {
       );
     } catch (error) {
       diagLog('enter:error', { message: error instanceof Error ? error.message : String(error) });
-      showOnlineNotice(error instanceof Error ? error.message : '进房间失败');
+      if (activeSpace.current === spaceId) showOnlineNotice(error instanceof Error ? error.message : '进房间失败');
+    } finally {
+      pendingEntry.current = false;
+      setConnecting(false);
     }
   };
 
   /** 两端都自认房主时，本机重进房间让位（设备号小的保留房主身份） */
   const rejoinWindow = useRef<number[]>([]);
   const rejoinRoom = () => {
-    if (!onlineSession) return;
+    if (!onlineSession || pendingEntry.current) return;
     // 15 秒内最多重进 2 次：Presence 迟迟不同步时不能无限重连
     const now = Date.now();
     rejoinWindow.current = rejoinWindow.current.filter(at => now - at < 15000);
@@ -332,30 +355,6 @@ function App() {
     diagLog('room:rejoin', { mode, attempt: rejoinWindow.current.length });
     setOnlineSession(null);
     void enterOnline(mode, true);
-  };
-
-  /** 对方已离线时由本机接管房主，避免访客永远停在「正在连接房间」 */
-  const takeOverRoom = async () => {
-    if (!cloud.space || !onlineSession) return;
-    const mode = onlineSession.mode;
-    try {
-      const ticket = await enterOnlineRoom(cloud.space, mode, myRole, true);
-      if (!ticket) return;
-      setOnlineSession({
-        roomId: ticket.roomId,
-        mode: ticket.mode,
-        isHost: true,
-        mySeat: ticket.mySeat,
-        hostSeat: ticket.hostSeat,
-        roles: [roleOfSeat(0), roleOfSeat(1)],
-        myRole: ticket.myRole,
-        hostRole: ticket.hostRole
-      });
-      showOnlineNotice('已接管房间，你现在是房主', true);
-      diagLog('room:takeover', { roomId: ticket.roomId.slice(-8), seat: ticket.mySeat });
-    } catch (error) {
-      showOnlineNotice(error instanceof Error ? error.message : '接管房间失败');
-    }
   };
 
   // 房主持续广播房间，另一台设备什么时候打开页面都能发现
@@ -429,13 +428,11 @@ function App() {
 
   const handleTaskAccept = () => {
     if (!taskData) return;
-    setTaskData(null);
     resolveTask(taskData, 'accept');
   };
 
   const handleTaskReject = () => {
     if (!taskData) return;
-    setTaskData(null);
     resolveTask(taskData, 'reject');
   };
 
@@ -485,7 +482,6 @@ function App() {
 
   const handlePoseDone = () => {
     setPoseImageSrc(null);
-    endTurn();
   };
 
   const handleWin = (id: number) => {
@@ -498,9 +494,6 @@ function App() {
 
   const handleBackFromGame = () => {
     if (confirm('返回主页？本局进度将清空，已选主题会保留。')) {
-      setIsMineBombChoiceOpen(false);
-      setTaskData(null);
-      setPoseImageSrc(null);
       resetGame();
       switchView('home');
     }
@@ -513,6 +506,7 @@ function App() {
         <div className="absolute inset-0 bg-black/40 backdrop-blur-[2px]" />
       </div>
 
+      {(state.view === 'home' || state.view === 'themes') && !onlineSession && (
       <div className="relative z-10 w-full max-w-[430px] h-full flex flex-col bg-black/20">
         <header className="app-header pb-2 px-6 shrink-0">
           <div className="flex justify-between items-start">
@@ -566,10 +560,10 @@ function App() {
 
         <main className="flex-1 min-h-0 relative overflow-hidden">
           <div
-            className={`absolute inset-0 flex flex-col px-6 pt-4 pb-2 transition-all duration-500 ease-in-out ${
+            className={`absolute inset-0 flex flex-col px-6 pt-4 pb-2 transition-[transform,opacity] duration-200 ease-out ${
               state.view === 'home'
                 ? 'translate-x-0 opacity-100'
-                : 'opacity-0 pointer-events-none -translate-x-full'
+                : 'invisible opacity-0 pointer-events-none -translate-x-full'
             }`}
           >
             <HomeView
@@ -577,9 +571,16 @@ function App() {
               myRole={myRole}
               themes={state.themes}
               gameMode={state.gameMode}
-              onSelectMode={selectGameMode}
+              onSelectMode={mode => {
+                selectGameMode(mode);
+                preloadMode(mode, Boolean(cloud.space));
+              }}
               onSelectTheme={handleSelectTheme}
               onStartGame={handleStartGame}
+              onStartLocal={cloud.space || cloud.loading ? startLocalGame : undefined}
+              onPrepareGame={() => preloadMode(state.gameMode, Boolean(cloud.space))}
+              starting={connecting}
+              restoringSession={cloud.loading}
               online={Boolean(cloud.space)}
               remoteModeLabel={remoteRoom && !onlineSession ? MODE_LABEL[remoteRoom.mode] : null}
               onJoinRemote={() => {
@@ -592,23 +593,24 @@ function App() {
           </div>
 
           <div
-            className={`absolute inset-0 flex flex-col min-h-0 px-6 pt-4 transition-all duration-500 ease-in-out ${
+            className={`absolute inset-0 flex flex-col min-h-0 px-6 pt-4 transition-[transform,opacity] duration-200 ease-out ${
               state.view === 'themes'
                 ? 'translate-x-0 opacity-100'
-                : 'opacity-0 pointer-events-none translate-x-full'
+                : 'invisible opacity-0 pointer-events-none translate-x-full'
             }`}
           >
-            <ThemesView
+            {state.view === 'themes' && <Suspense fallback={<p role="status" className="text-sm text-gray-400">正在加载题库…</p>}><ThemesView
               themes={state.themes}
               onCreateTheme={() => setIsCreateThemeModalOpen(true)}
               onEditTheme={themeId => setEditingThemeId(themeId)}
-            />
+            /></Suspense>}
           </div>
         </main>
 
         <BottomNav activeView={state.view} onNavigate={handleNavigate} />
-      </div>
+      </div>)}
 
+      <Suspense fallback={<LoadingView />}>
       <ThemeSelectorModal
         isOpen={isThemeModalOpen}
         themes={selectableThemes}
@@ -623,7 +625,7 @@ function App() {
         taskData={taskData}
         onAccept={handleTaskAccept}
         onReject={handleTaskReject}
-        onClose={handleTaskReject}
+        onClose={state.view === 'game' ? undefined : handleTaskReject}
       />
 
       <MineBombChoiceModal
@@ -650,7 +652,7 @@ function App() {
         }}
       />
 
-      <ThemeCreateModal
+      {isCreateThemeModalOpen && <ThemeCreateModal
         isOpen={isCreateThemeModalOpen}
         onClose={() => setIsCreateThemeModalOpen(false)}
         onCreate={input => {
@@ -658,9 +660,9 @@ function App() {
           setIsCreateThemeModalOpen(false);
           if (id) setEditingThemeId(id);
         }}
-      />
+      />}
 
-      <ThemeEditorModal
+      {editingThemeId && <ThemeEditorModal
         isOpen={!!editingThemeId}
         theme={editingThemeId ? state.themes.find(t => t.id === editingThemeId) || null : null}
         onClose={() => {
@@ -672,9 +674,9 @@ function App() {
         onUpdateTask={updateThemeTask}
         onRemoveTask={(themeId, index) => removeThemeTask(themeId, index)}
         onOpenAiImport={themeId => setAiImportThemeId(themeId)}
-      />
+      />}
 
-      <AiImportModal
+      {aiImportThemeId && <AiImportModal
         isOpen={!!aiImportThemeId}
         themeName={aiImportThemeId ? state.themes.find(t => t.id === aiImportThemeId)?.name || '' : ''}
         onClose={() => setAiImportThemeId(null)}
@@ -682,7 +684,7 @@ function App() {
           if (!aiImportThemeId) return;
           importThemeTasks(aiImportThemeId, tasks, mode);
         }}
-      />
+      />}
 
       {state.view === 'game' && (
         <GameView
@@ -691,6 +693,7 @@ function App() {
           pathCoords={state.pathCoords}
           currentTurn={state.turn}
           isRolling={state.isRolling}
+          blocked={!!taskData || winnerId !== null}
           onMove={movePlayer}
           onCheckTile={checkTile}
           onEndTurn={endTurn}
@@ -708,7 +711,7 @@ function App() {
           currentTurn={state.turn}
           onDrawTask={drawCardTask}
           onTaskTrigger={handleTaskTrigger}
-          onEndTurn={endTurn}
+          localDrawnKeys={state.usedCardKeys}
           pendingCards={taskData ? 1 : 0}
           onBack={handleBackFromGame}
         />
@@ -737,7 +740,7 @@ function App() {
           currentTurn={state.turn}
           onPoseTrigger={setPoseImageSrc}
           onEndTurn={endTurn}
-          pendingCards={taskData ? 1 : 0}
+          pendingCards={poseImageSrc ? 1 : 0}
           onBack={handleBackFromGame}
         />
       )}
@@ -924,7 +927,7 @@ function App() {
         </div>
       )}
 
-      <CloudPanel
+      {cloudOpen && <CloudPanel
         open={cloudOpen}
         onClose={() => setCloudOpen(false)}
         cloud={cloud}
@@ -939,7 +942,7 @@ function App() {
         onRetrySync={cloud.retrySync}
         supabaseHost={supabaseHost}
         lastSyncedAt={cloudSync.lastSyncedAt}
-      />
+      />}
 
       {onlineSession && (
         <OnlineStage
@@ -955,10 +958,11 @@ function App() {
             void leaveOnlineRoom(onlineSession.roomId);
             setOnlineSession(null);
           }}
-          onTakeOver={() => void takeOverRoom()}
+          onTakeOver={() => void enterOnline(onlineSession.mode, true, true)}
           onConflict={rejoinRoom}
         />
       )}
+      </Suspense>
     </div>
   );
 }

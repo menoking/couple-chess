@@ -56,14 +56,15 @@ export interface RoomPresence {
 }
 
 const presenceListeners = new Set<() => void>();
-const sharedReadyWaiters = new Set<() => void>();
+const sharedReadyWaiters = new Set<(ready: boolean) => void>();
 let activeRoomId: string | null = null;
 let activePresenceMeta: RoomPresenceTrack | null = null;
 
 async function trackRoomPresence(channel: RealtimeChannel, meta: RoomPresenceTrack): Promise<void> {
   activePresenceMeta = meta;
   activeRoomId = meta.roomId;
-  await channel.track(meta);
+  const result = await channel.track(meta);
+  if (result !== 'ok') throw new Error('房间在线状态登记失败，请重新连接');
 }
 
 function readPresence(channel: RealtimeChannel, roomId: string): RoomPresence[] {
@@ -106,7 +107,18 @@ export function decideHost(peers: RoomPresence[], myId: string, at: number): boo
   return earliest?.deviceId === myId;
 }
 
-/** 从在场设备里找到房主的性别；找不到时以我自己的性别兜底。 */
+// 已坐稳的两位优先，近乎同时开房的设备按同一顺序争取剩余座位。
+export function roomHasSeat(peers: RoomPresence[], myId: string, at: number): boolean {
+  const others = peers.filter(peer => peer.deviceId !== myId);
+  if (others.length < 2) return true;
+  const candidates = [...others, peers.find(peer => peer.deviceId === myId) ?? {
+    deviceId: myId, at, role: 'peer' as const, roomId: ''
+  }];
+  candidates.sort((a, b) => Number(a.role === 'peer') - Number(b.role === 'peer') ||
+    rankOf(a).localeCompare(rankOf(b)));
+  return candidates.slice(0, 2).some(peer => peer.deviceId === myId);
+}
+
 /** Presence 事件驱动等待：看到对方立即返回；无人时只留一个很短的稳定窗口。 */
 async function waitForPresence(
   channel: RealtimeChannel,
@@ -120,10 +132,12 @@ async function waitForPresence(
   return new Promise(resolve => {
     let done = false;
     let settleTimer: number | null = null;
+    const timeout = window.setTimeout(() => finish(), timeoutMs);
     const finish = () => {
       if (done) return;
       done = true;
       if (settleTimer !== null) window.clearTimeout(settleTimer);
+      window.clearTimeout(timeout);
       presenceListeners.delete(onPresence);
       resolve(readPresence(channel, roomId));
     };
@@ -138,7 +152,6 @@ async function waitForPresence(
     presenceListeners.add(onPresence);
     // 如果 track 的 sync 在注册监听前已经到达，也不会退回过去的 600ms 轮询。
     scheduleSettle();
-    window.setTimeout(finish, timeoutMs);
   });
 }
 
@@ -173,11 +186,19 @@ export async function enterOnlineRoom(
 
   const peers = await waitForPresence(channel, roomId, 2, 600, 140);
   // forceHost：对方已离线时由本机接管，避免永远停在「正在连接房间」
-  let isHost = forceHost || decideHost(peers, myId, at);
+  if (!roomHasSeat(peers, myId, at)) {
+    await leaveOnlineRoom(roomId);
+    throw new Error('房间已有两位玩家，请等一位退出后再加入');
+  }
+  const others = peers.filter(peer => peer.deviceId !== myId);
+  let isHost = (forceHost && others.every(peer => peer.role === 'guest')) || decideHost(peers, myId, at);
 
   // 房主坐自己性别对应的座位；访客优先自己座位，只有撞座才换到另一端。
   // 旧版本 Presence 可能没有 seat，用 gender 兜底，再不行就占另一个座。
-  const preferred = seatOfRole(myRole);
+  // 房主离线后，接替者使用空出的座位，已在房间里的访客保持原座位。
+  const existingGuest = isHost ? others.find(entry => entry.role === 'guest') : undefined;
+  const effectiveRole = existingGuest?.seat !== undefined ? roleOfSeat(otherSeat(existingGuest.seat)) : myRole;
+  const preferred = seatOfRole(effectiveRole);
   const hostSeatOf = (entry: RoomPresence | undefined, fallback: Seat): Seat =>
     entry?.seat !== undefined
       ? entry.seat
@@ -185,9 +206,10 @@ export async function enterOnlineRoom(
         ? seatOfRole(entry.gender)
         : fallback;
 
-  const hostMeta = peers.find(entry => entry.role === 'host' && entry.deviceId !== myId);
+  const hostMeta = others.find(entry => entry.role === 'host')
+    ?? others.filter(entry => entry.role === 'peer').sort((a, b) => rankOf(a).localeCompare(rankOf(b)))[0];
   let hostSeat: Seat = isHost ? preferred : hostSeatOf(hostMeta, otherSeat(preferred));
-  let seats = assignSeats({ myRole, hostSeat, isHost });
+  let seats = assignSeats({ myRole: effectiveRole, hostSeat, isHost });
 
   await trackRoomPresence(channel, {
     roomId,
@@ -203,6 +225,10 @@ export async function enterOnlineRoom(
   let settledPeers = peers;
   if (isHost) {
     settledPeers = await waitForPresence(channel, roomId, 2, 450, 100);
+  }
+  if (!roomHasSeat(settledPeers, myId, at)) {
+    await leaveOnlineRoom(roomId);
+    throw new Error('房间已有两位玩家，请等一位退出后再加入');
   }
   const rivalHost = settledPeers
     .filter(entry => entry.role === 'host' && entry.deviceId !== myId)
@@ -248,6 +274,7 @@ export async function leaveOnlineRoom(roomId: string): Promise<void> {
   activeRoomId = null;
   activePresenceMeta = null;
   await sharedChannel.untrack();
+  releaseUnusedChannel();
 }
 
 /** 同一间屋子只开一个频道：房主用它广播，另一方用它接收。 */
@@ -255,26 +282,47 @@ const roomListeners = new Set<(room: RoomAnnounce) => void>();
 let sharedChannel: RealtimeChannel | null = null;
 let sharedSpaceId: string | null = null;
 let sharedSubscribed = false;
+let hostedRoom: RoomAnnounce | null = null;
 const pendingRoomAnnouncements = new Map<string, RoomAnnounce>();
+
+function releaseUnusedChannel(): void {
+  // StrictMode 会立刻重新订阅同一小屋，等这一轮 effect 全部执行完再释放。
+  queueMicrotask(() => {
+    if (roomListeners.size || activeRoomId || hostedRoom || !sharedChannel || !supabase) return;
+    const channel = sharedChannel;
+    sharedChannel = null;
+    sharedSpaceId = null;
+    sharedSubscribed = false;
+    sharedReadyWaiters.forEach(finish => finish(false));
+    void supabase.removeChannel(channel);
+  });
+}
 
 function getRoomChannel(client: NonNullable<typeof supabase>, spaceId: string): RealtimeChannel {
   if (sharedChannel && sharedSpaceId === spaceId) return sharedChannel;
-  if (sharedChannel) void client.removeChannel(sharedChannel);
+  if (sharedChannel) {
+    sharedReadyWaiters.forEach(finish => finish(false));
+    void client.removeChannel(sharedChannel);
+  }
+  hostedRoom = null;
 
   sharedSubscribed = false;
   activeRoomId = null;
   activePresenceMeta = null;
   pendingRoomAnnouncements.clear();
   const channel = client.channel(SPACE_ROOM_TOPIC(spaceId), {
-    config: { presence: { key: getDeviceId() } }
+    config: { private: true, presence: { key: getDeviceId() } }
   });
   sharedChannel = channel;
   sharedSpaceId = spaceId;
   channel.on('broadcast', { event: 'room-open' }, payload => {
     if (sharedChannel !== channel) return;
     const data = payload.payload as RoomAnnounce | undefined;
-    if (!data || data.fromDevice === getDeviceId()) return;
+    if (!data || data.roomId !== roomIdOf(spaceId, data.mode) || data.fromDevice === getDeviceId()) return;
     roomListeners.forEach(listener => listener(data));
+  });
+  channel.on('broadcast', { event: 'room-query' }, () => {
+    if (sharedChannel === channel && hostedRoom) broadcastRoom(channel, hostedRoom);
   });
   channel.on('presence', { event: 'sync' }, () => {
     if (sharedChannel !== channel) return;
@@ -284,11 +332,13 @@ function getRoomChannel(client: NonNullable<typeof supabase>, spaceId: string): 
     if (sharedChannel !== channel) return;
     if (status !== 'SUBSCRIBED') {
       sharedSubscribed = false;
+      sharedReadyWaiters.forEach(finish => finish(false));
       return;
     }
     sharedSubscribed = true;
     if (activePresenceMeta) void channel.track(activePresenceMeta);
-    sharedReadyWaiters.forEach(resolve => resolve());
+    sharedReadyWaiters.forEach(finish => finish(true));
+    if (roomListeners.size) void channel.send({ type: 'broadcast', event: 'room-query', payload: {} });
     sharedReadyWaiters.clear();
     // startRoomHeartbeat 可能早于 SUBSCRIBED；订阅成功后立即补发，不再等下一次心跳。
     pendingRoomAnnouncements.forEach(announce => {
@@ -303,18 +353,17 @@ function getRoomChannel(client: NonNullable<typeof supabase>, spaceId: string): 
   return channel;
 }
 
-function waitForSharedChannel(timeoutMs = 1500): Promise<void> {
+function waitForSharedChannel(): Promise<void> {
   if (sharedSubscribed) return Promise.resolve();
-  return new Promise(resolve => {
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
+  return new Promise((resolve, reject) => {
+    const finish = (ready: boolean) => {
+      window.clearTimeout(timeout);
       sharedReadyWaiters.delete(finish);
-      resolve();
+      if (ready) resolve();
+      else reject(new Error('小屋连接失败，请检查网络并确认已执行新版 supabase/fix-cloud.sql'));
     };
+    const timeout = window.setTimeout(() => finish(false), 10000);
     sharedReadyWaiters.add(finish);
-    window.setTimeout(finish, timeoutMs);
   });
 }
 
@@ -340,12 +389,16 @@ export function startRoomHeartbeat(
   if (!client) return () => undefined;
 
   const channel = getRoomChannel(client, space.id);
-  const send = () => broadcastRoom(channel, { roomId, mode, hostRole });
+  const announcement = { roomId, mode, hostRole };
+  hostedRoom = announcement;
+  const send = () => broadcastRoom(channel, announcement);
   send();
   const timer = window.setInterval(send, 5000);
 
   return () => {
     window.clearInterval(timer);
+    if (hostedRoom !== announcement) return;
+    hostedRoom = null;
     pendingRoomAnnouncements.delete(roomId);
     broadcastRoom(channel, { roomId, mode, hostRole, closed: true });
   };
@@ -359,10 +412,12 @@ export function subscribeSpaceRooms(
   const client = supabase;
   if (!client) return () => undefined;
 
-  getRoomChannel(client, space.id);
+  const channel = getRoomChannel(client, space.id);
   roomListeners.add(onAnnounce);
+  if (sharedSubscribed) void channel.send({ type: 'broadcast', event: 'room-query', payload: {} });
 
   return () => {
     roomListeners.delete(onAnnounce);
+    releaseUnusedChannel();
   };
 }

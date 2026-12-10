@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { motionDelay } from './motion';
 
 interface DiceProps {
   isRolling: boolean;
@@ -29,16 +30,17 @@ export function Dice({ isRolling, result, onRollComplete }: DiceProps) {
     } else if (!isRolling && result && cubeRef.current) {
       cubeRef.current.style.transform = `translateZ(-40px) ${ROTATIONS[result]}`;
 
+      if (!onRollCompleteRef.current) return;
       const timer = setTimeout(() => {
         onRollCompleteRef.current?.();
-      }, 600);
+      }, motionDelay(160));
 
       return () => clearTimeout(timer);
     }
   }, [isRolling, result]);
 
   return (
-    <div className="scene cursor-pointer">
+    <div className="scene" aria-hidden="true">
       <div
         ref={cubeRef}
         className={`cube ${isRolling ? 'rolling' : ''}`}

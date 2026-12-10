@@ -44,6 +44,31 @@ describe('queued localStorage writes', () => {
     expect(store.getItem('cfc:same')).toBe('"new"');
   });
 
+  it('reads queued writes immediately and does not resurrect a signed-out legacy save', async () => {
+    const store = new MemoryStorage();
+    const storage = await loadStorageModule(store);
+    storage.saveToStorage('a', 'latest');
+    expect(storage.loadFromStorage('a', '')).toBe('latest');
+    store.setItem('couples-ludo-game-state', '"legacy"');
+    expect(storage.loadFromStorage('couples-ludo-game-state', null)).toBe('legacy');
+    storage.resetLocalState();
+    expect(storage.loadFromStorage('couples-ludo-game-state', null)).toBeNull();
+  });
+
+  it('keeps sandbox saves and device identity out of portable backups', async () => {
+    const store = new MemoryStorage();
+    const storage = await loadStorageModule(store);
+    store.setItem('cfc:device-id', 'this-device');
+    store.setItem('cfc:sandbox:game', 'test');
+    store.setItem('cfc:room-snapshot:one', 'room');
+    store.setItem('cfc:couples-ludo-game-state', 'game');
+    const backup = storage.exportLocalBackup();
+    expect(backup.entries).toEqual({ 'couples-ludo-game-state': 'game' });
+    expect(storage.importLocalBackup({ ...backup, entries: { ...backup.entries, 'device-id': 'other', 'sandbox:game': 'bad' } })).toBe(1);
+    expect(store.getItem('cfc:device-id')).toBe('this-device');
+    expect(store.getItem('cfc:sandbox:game')).toBe('test');
+  });
+
   it('delete, import and logout clear conflicting pending writes', async () => {
     const store = new MemoryStorage();
     const storage = await loadStorageModule(store);

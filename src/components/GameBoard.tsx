@@ -74,10 +74,9 @@ export function GameBoard({ boardMap, pathCoords, players, currentTurn }: GameBo
           return (
              <div
               key={player.id}
-              className="absolute w-[14.28%] h-[14.28%] flex items-center justify-center transition-all duration-500 ease-in-out z-20"
+              className="absolute top-0 left-0 w-[14.285714%] h-[14.285714%] flex items-center justify-center transition-transform duration-100 ease-out z-20"
               style={{
-                top: `${(coord.r / 7) * 100}%`,
-                left: `${(coord.c / 7) * 100}%`,
+                transform: `translate(${coord.c * 100}%, ${coord.r * 100}%)`,
               }}
             >
               <div 

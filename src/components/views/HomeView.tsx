@@ -12,8 +12,12 @@ interface HomeViewProps {
   onSelectMode: (mode: GameMode) => void;
   onSelectTheme: (playerId: number) => void;
   onStartGame: () => void;
+  onStartLocal?: () => void;
+  onPrepareGame?: () => void;
   /** 登录态：卡包改为进房后各自选择，首页不再提供旧入口 */
   online?: boolean;
+  starting?: boolean;
+  restoringSession?: boolean;
   /** 对方正在玩的玩法（房主心跳有效期内），显示在标题上方 */
   remoteModeLabel?: string | null;
   onJoinRemote?: () => void;
@@ -152,7 +156,11 @@ export function HomeView({
   onSelectMode,
   onSelectTheme,
   onStartGame,
+  onStartLocal,
+  onPrepareGame,
   online = false,
+  starting = false,
+  restoringSession = false,
   remoteModeLabel = null,
   onJoinRemote
 }: HomeViewProps) {
@@ -215,7 +223,7 @@ export function HomeView({
         )}
 
         <div className="text-center mb-4">
-          <h2 className="text-xl text-gray-300 font-medium">配置游戏角色</h2>
+          <h2 className="text-xl text-gray-300 font-medium">选择玩法</h2>
           <p className="text-sm text-gray-500 mt-2">
             {shouldShowThemeSelectors ? themeHint : '选择游戏模式即可开始'}
           </p>
@@ -227,7 +235,13 @@ export function HomeView({
             <button
               key={category.id}
               type="button"
-              onClick={() => setActiveCategory(category.id)}
+              aria-pressed={activeCategory === category.id}
+              onClick={() => {
+                if (activeCategory === category.id) return;
+                setActiveCategory(category.id);
+                onSelectMode(category.modes[0].id);
+                if (scrollerRef.current) scrollerRef.current.scrollLeft = 0;
+              }}
               className={`shrink-0 rounded-full px-4 py-2 text-sm font-bold transition-all ios-btn ${
                 category.id === activeCategory
                   ? 'bg-white text-black'
@@ -256,6 +270,7 @@ export function HomeView({
               return (
                 <button
                   key={mode.id}
+                  aria-pressed={isActive}
                   type="button"
                   onClick={() => {
                     if (dragState.current.moved) {
@@ -294,7 +309,7 @@ export function HomeView({
             </div>
             <div className="mt-1 text-[11px] leading-relaxed text-gray-400">
               {THEME_FREE_MODES.has(gameMode)
-                ? '这个玩法自带内容、不抽主题卡，进房后不用选卡包，任意一方点「开始游戏」即可。'
+                ? '这个玩法自带内容，进房即可开局。'
                 : '点开始会自动进入房间。两台设备各自勾选卡包并点「锁定我的卡包」，双方都锁定后自动合并成公共题库并开局。'}
             </div>
           </div>
@@ -309,12 +324,13 @@ export function HomeView({
             const isMale = player.role === 'male';
             const isMe = player.role === myRole;
             const selectorName = `${player.name}${isMe ? '（你）' : ''} (Player ${player.id + 1})`;
-            const selectedThemeLabel = theme?.name || '未选择主题';
+            const selectedThemeLabel = theme?.name || '自动选择卡包';
 
             return (
-              <div
+              <button
+                type="button"
                 key={player.id}
-                className="ios-card p-5 flex items-center justify-between ios-btn cursor-pointer group border border-white/5"
+                className="ios-card w-full p-5 flex items-center justify-between text-left ios-btn group border border-white/5"
                 onClick={() => onSelectTheme(player.id)}
               >
                 <div className="flex items-center gap-4">
@@ -341,7 +357,7 @@ export function HomeView({
                   </div>
                 </div>
                 <ChevronRight className="text-gray-600" size={20} />
-              </div>
+              </button>
             );
           })}
         </div>
@@ -351,14 +367,28 @@ export function HomeView({
       <div className="relative z-20 shrink-0 pt-3 pb-1 bg-gradient-to-t from-black via-black/95 to-black/0">
         <button
           type="button"
-          className="w-full h-14 bg-white rounded-full text-black font-semibold text-lg shadow-lg ios-btn flex items-center justify-center gap-2"
+          className="w-full h-14 bg-white rounded-full text-black font-semibold text-lg shadow-lg ios-btn flex items-center justify-center gap-2 disabled:opacity-60"
           onClick={onStartGame}
+          onFocus={onPrepareGame}
+          onPointerEnter={onPrepareGame}
+          disabled={starting || restoringSession}
+          aria-busy={starting || restoringSession}
         >
           <span>
-            {online ? '进房并开始' : MODE_START_LABELS[gameMode] ?? '开始游戏'}
+            {restoringSession ? '正在恢复联机会话…' : starting ? '正在进房…' : online ? '进房并开始' : MODE_START_LABELS[gameMode] ?? '开始游戏'}
           </span>
           <ChevronRight size={20} />
         </button>
+        {onStartLocal && (
+          <button
+            type="button"
+            className="ios-btn mt-1 h-11 w-full rounded-full text-sm font-semibold text-gray-300 disabled:opacity-50"
+            onClick={onStartLocal}
+            disabled={starting}
+          >
+            同屏开局
+          </button>
+        )}
       </div>
     </div>
   );

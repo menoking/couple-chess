@@ -18,6 +18,14 @@ describe('RoomActionEnvelope', () => {
     if (checked.ok) expect(normalizeEnvelopeAction(checked.envelope)).toMatchObject({ seat: 0, baseSeq: 4 });
   });
 
+  it('accepts a board roll and declines incomplete or damaged game messages', () => {
+    const roll = createActionEnvelope({ type: 'boardRoll', seat: 0, expectedRoll: 0, runId: 0 }, 'device-a', 0, 0);
+    expect(validateActionEnvelope(roll, mapping, new Set()).ok).toBe(true);
+    for (const action of [{ type: 'boardRoll', seat: 0 }, { type: 'patchBatch', seat: 0, entries: null }]) {
+      expect(validateActionEnvelope({ ...roll, action }, mapping, new Set())).toMatchObject({ ok: false, reason: 'malformed' });
+    }
+  });
+
   it('rejects wrong seats, unknown devices, duplicate actions and protocol mismatches', () => {
     const valid = createActionEnvelope({ type: 'endTurn', seat: 0, expectedTurn: 0 }, 'device-a', 0, 0, 'same');
     expect(validateActionEnvelope({ ...valid, actorSeat: 1 }, mapping, new Set())).toMatchObject({ ok: false, reason: 'seat-mismatch' });

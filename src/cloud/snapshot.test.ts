@@ -69,7 +69,7 @@ describe('room snapshot privacy', () => {
     expect(mergeSnapshot(local, authoritative, 1).cardPool).toEqual(authoritative.cardPool);
   });
 
-  it('session persistence keeps lobby structure but drops plaintext pools and gameplay state', () => {
+  it('returns a refreshed game to an unlocked lobby with its picks and without private content', () => {
     const state: RoomSnapshot = {
       ...createRoom('card', ['male', 'female'], 0),
       lobbyLocked: true,
@@ -84,8 +84,9 @@ describe('room snapshot privacy', () => {
     };
     saveRoomSnapshot('room', state);
     const restored = loadRoomSnapshot('room');
-    expect(restored?.picks).toEqual(state.picks);
-    expect(restored?.lobbyLocked).toBe(true);
+    expect(restored?.picks).toEqual(state.picks.map(pick => ({ ...pick, locked: false })));
+    expect(restored?.lobbyLocked).toBe(false);
+    expect(restored?.dataResetSeq).toBeGreaterThan(state.seq);
     expect(restored?.cardPool).toEqual([]);
     expect(restored?.draftPools).toEqual([[], []]);
     expect(restored?.data).toEqual({});
@@ -110,6 +111,7 @@ describe('room snapshot privacy', () => {
     expect(delta.changes).not.toHaveProperty('cardPool');
     expect(applyViewDelta(previous, delta)).toEqual(next);
     expect(applyViewDelta({ ...previous, seq: previous.seq + 1 }, delta)).toBeNull();
+    expect(applyViewDelta({ ...previous, roomSessionId: 'replacement' }, delta)).toBeNull();
   });
 
   it('propagates removals without resending unchanged private-safe data', () => {

@@ -2,13 +2,14 @@ import type { GameMode, TaskContinuation, TaskExecutionMode, TaskExecutor } from
 
 export type Seat = 0 | 1;
 export type Role = 'male' | 'female';
-export const ROOM_PROTOCOL_VERSION = 10;
+export const ROOM_PROTOCOL_VERSION = 12;
 
 export interface OnlineCard {
   task: string;
   themeName: string;
   /** 题库中的原始执行规则，合并卡池时也必须保留。 */
   executor?: TaskExecutor;
+  moveDelta?: number;
 }
 
 /** drawn 仅用于兼容旧房间；新流程点击卡面会原子完成抽取和公开。 */
@@ -61,11 +62,13 @@ export interface RoomSnapshot {
   dataSeq: Record<string, number>;
   /** 最近一次清空玩法 data 的 seq；更早快照发出的 patch 一律作废。 */
   dataResetSeq: number;
-  /** 公共频道兜底快照携带的房主设备号，用于两端都自认房主时的仲裁 */
+  /** 房主设备号与本次权威运行的标识。重连复用会话，重新开房产生新会话。 */
   hostId?: string;
+  roomSessionId?: string;
 }
 
 export type RoomAction =
+  | { type: 'boardRoll'; seat: Seat; expectedRoll: number; runId: number }
   | { type: 'jungleMove'; seat: Seat; from: number; to: number; runId: number; expectedMove: number }
   | ({ type: 'goPlay'; seat: Seat; runId: number; expectedMove: number } &
       ({ kind: 'place'; index: number } | { kind: 'pass' | 'surrender' }))
@@ -95,7 +98,7 @@ export type RoomAction =
   | { type: 'pickThemes'; seat: Seat; themeIds: string[]; pool: OnlineCard[] }
   | { type: 'lockLobby'; seat: Seat; themeIds: string[]; pool: OnlineCard[] }
   | { type: 'unlockLobby'; seat: Seat }
-  | { type: 'forceLobby'; seat: Seat; pool: OnlineCard[] }
+  | { type: 'forceLobby'; seat: Seat; pool: OnlineCard[]; themeIds?: string[] }
   | { type: 'restart'; seat: Seat }
   | { type: 'bluffReady'; seat: Seat; round: number; dice: number[] }
   | { type: 'bluffChallenge'; seat: Seat; round: number }
@@ -108,5 +111,6 @@ export interface RoomActionEnvelope {
   deviceId: string;
   actorSeat: Seat;
   baseSeq: number;
+  roomSessionId?: string;
   action: RoomAction;
 }

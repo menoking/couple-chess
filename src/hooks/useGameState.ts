@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { THEME_FREE_MODES } from '../rules/registry';
+import { THEME_FREE_MODES, themeModeOfGame } from '../rules/registry';
 import {
   BingoBoard,
   BingoCell,
@@ -24,11 +24,13 @@ import {
   applyMoveDelta,
   buildBingoDecks,
   buildTaskEvent,
-  chooseRandomTask,
+  completeBingoCellOnBoard,
+  resolveBoardTile,
   chooseRewardTask,
   createMineTaskEvent,
   isThemeAllowed,
-  isThemeAllowedForRole
+  isThemeAllowedForRole,
+  recommendedStartTheme
 } from '../rules/modeRules';
 import { loadFromStorage, saveToStorage } from '../utils/localStorage';
 import { taskKeyOf } from '../utils/freshPick';
@@ -37,7 +39,7 @@ import { DEFAULT_THEMES } from '../data/defaultThemes';
 import { normalizeLegacyTaskExecutor } from '../rules/taskRules';
 
 const STORAGE_KEY = 'couples-ludo-game-state';
-const DEFAULT_THEME_IDS = new Set(DEFAULT_THEMES.map(theme => theme.id));
+const defaultsById = new Map(DEFAULT_THEMES.map(theme => [theme.id, theme]));
 
 const initialPlayers: Player[] = [
   { id: 0, name: '男方', color: '#0A84FF', role: 'male', step: 0, themeId: null },
@@ -190,24 +192,22 @@ function clampMoveDelta(value: unknown) {
 
 function parseTaskText(input: string): TaskCard | null {
   const parts = input.split(',').map(part => part.trim());
-  const maybeExecutor = parts.length >= 2 ? parts[parts.length - 2] : '';
-  const maybeMove = parts.length >= 3 ? parts[parts.length - 1] : '';
-  const hasExecutor = maybeExecutor === '1' || maybeExecutor === '2' || maybeExecutor === '3';
-  const hasMove = /^[-+]\d+$/.test(maybeMove);
-
-  if (!hasExecutor) {
+  const last = parts[parts.length - 1];
+  const hasMove = parts.length >= 3 && /^[-+]\d+$/.test(last);
+  const metadataCount = hasMove ? 2 : 1;
+  const maybeExecutor = parts[parts.length - metadataCount];
+  if (parts.length <= metadataCount || !['1', '2', '3'].includes(maybeExecutor)) {
     const text = input.trim();
     return text ? { text, executor: 'both', moveDelta: 0 } : null;
   }
 
-  const metadataCount = hasMove ? 2 : 1;
   const text = parts.slice(0, parts.length - metadataCount).join(',').trim();
   if (!text) return null;
 
   return {
     text,
     executor: normalizeExecutor(maybeExecutor),
-    moveDelta: hasMove ? clampMoveDelta(maybeMove) : 0
+    moveDelta: hasMove ? clampMoveDelta(last) : 0
   };
 }
 
@@ -284,75 +284,77 @@ function normalizePlayers(input: unknown): Player[] {
       name: typeof record.name === 'string' ? record.name : base.name,
       color: typeof record.color === 'string' ? record.color : base.color,
       role: roleValue === 'male' || roleValue === 'female' ? roleValue : base.role,
-      step: typeof record.step === 'number' ? record.step : 0,
+      step: typeof record.step === 'number' && Number.isFinite(record.step)
+        ? Math.max(0, Math.min(48, Math.trunc(record.step))) : 0,
       themeId: typeof themeIdValue === 'string' || themeIdValue === null ? themeIdValue : null
     };
   });
 }
 
-function normalizeThemes(input: unknown): Theme[] {
-  const incoming = Array.isArray(input) ? input : [];
-  const source = [...DEFAULT_THEMES, ...incoming];
+function normalizeThemes(input: unknown, includeBuiltinEdits: boolean): Theme[] {
+  const themes = new Map(defaultsById);
+  const seen = new Set<string>();
+  for (const record of Array.isArray(input) ? input : []) {
+    if (!isRecord(record)) continue;
+    const id = typeof record.id === 'string' && record.id ? record.id : createThemeId(new Set(themes.keys()));
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const builtin = defaultsById.get(id);
+    // 旧存档包含整套随版本发布的题库。新版只保存用户编辑过的题库。
+    if (builtin && !includeBuiltinEdits) continue;
+    if (Object.is(record, builtin)) continue;
+    const tasks = Array.isArray(record.tasks)
+      ? record.tasks.map(normalizeTask).filter((task): task is TaskCard => task !== null)
+      : builtin?.tasks ?? [];
+    const modes = Array.isArray(record.modes)
+      ? record.modes.filter((mode): mode is ThemeMode => THEME_MODES.has(mode as ThemeMode)) : [];
+    const tags = Array.isArray(record.tags)
+      ? record.tags.map(normalizeThemeTag).filter((tag): tag is ThemeTag => tag !== null) : [];
+    const rawName = typeof record.name === 'string' ? record.name.trim() : '';
+    const theme: Theme = {
+      id,
+      name: rawName && rawName !== id && !defaultsById.has(rawName) ? rawName : builtin?.name ?? '未命名主题',
+      desc: typeof record.desc === 'string' ? record.desc : builtin?.desc ?? '',
+      audience: record.audience === 'male' || record.audience === 'female' || record.audience === 'common'
+        ? record.audience : builtin?.audience ?? 'common',
+      modes: modes.length ? modes : builtin?.modes ?? DEFAULT_THEME_MODES,
+      tasks,
+      tags: tags.length ? tags : builtin?.tags ?? [{ kind: 'plain', label: '自定义' }]
+    };
+    // 云端下发的默认内容是 JSON 副本。复用内置对象可使后续每个回合的存档保持精简。
+    if (!builtin || JSON.stringify(theme) !== JSON.stringify({ ...theme, ...builtin })) themes.set(id, theme);
+  }
+  return [...themes.values()];
+}
 
-  return source
-    .map(t => {
-      const record = isRecord(t) ? t : {};
-      const id = typeof record.id === 'string' ? record.id : `theme_${Date.now()}`;
-      const defaultTheme = DEFAULT_THEMES.find(theme => theme.id === id);
-      const tasksValue = record.tasks;
-      const tasks = Array.isArray(tasksValue)
-        ? tasksValue
-            .map(normalizeTask)
-            .filter((x): x is TaskCard => !!x)
-        : defaultTheme?.tasks ?? [];
+export function gameStateForStorage(state: GameState) {
+  return {
+    ...state,
+    themesFormat: 'overrides-v1',
+    themes: state.themes.filter(theme => theme !== defaultsById.get(theme.id))
+  };
+}
 
-      const audienceValue = record.audience;
-      const modesValue = record.modes;
-      const modes = Array.isArray(modesValue)
-        ? modesValue.filter((mode): mode is ThemeMode => THEME_MODES.has(mode as ThemeMode))
-        : [];
-      const tagsValue = record.tags;
-      const tags = Array.isArray(tagsValue)
-        ? tagsValue.map(normalizeThemeTag).filter((tag): tag is ThemeTag => !!tag)
-        : [];
+export function restoreCloudThemes(themes: unknown[]): Theme[] {
+  // 旧版云端行保存了整份内置题库。随版本更新的默认包从当前构建读取。
+  return normalizeThemes(themes.filter(theme => isRecord(theme) &&
+    (!defaultsById.has(String(theme.id)) || theme.cfcUserEdited === true)), true);
+}
 
-      return {
-        id,
-        name: (() => {
-          const rawName = typeof record.name === 'string' ? record.name : '';
-          // 旧云端数据可能把 id 写进了 name（显示成 mine_dare_default），回退到内置主题名
-          if (!rawName || rawName === id || DEFAULT_THEME_IDS.has(rawName)) {
-            return defaultTheme?.name ?? '未命名主题';
-          }
-          return rawName;
-        })(),
-        desc: typeof record.desc === 'string' ? record.desc : defaultTheme?.desc ?? '',
-        audience:
-          audienceValue === 'common' || audienceValue === 'male' || audienceValue === 'female'
-            ? audienceValue
-            : defaultTheme?.audience ?? 'common',
-        modes: modes.length > 0 ? modes : defaultTheme?.modes ?? DEFAULT_THEME_MODES,
-        tasks,
-        tags: tags.length > 0 ? tags : defaultTheme?.tags ?? [{ kind: 'plain', label: '自定义' }]
-      } satisfies Theme;
-    })
-    .reduce<Theme[]>((acc, theme) => {
-      // 内置主题：始终以最新的 DEFAULT_THEMES 定义为准，避免旧存档中的过期标签/任务覆盖新版本
-      if (DEFAULT_THEME_IDS.has(theme.id)) {
-        const existing = acc.find(t => t.id === theme.id);
-        const fresh = DEFAULT_THEMES.find(t => t.id === theme.id) ?? theme;
-        if (existing) {
-          return acc.map(item => (item.id === theme.id ? fresh : item));
-        }
-        acc.push(fresh);
-        return acc;
-      }
-      if (acc.some(t => t.id === theme.id)) {
-        return acc;
-      }
-      acc.push(theme);
-      return acc;
-    }, []);
+export function cloudThemesForStorage(themes: Theme[]) {
+  return themes.filter(theme => theme !== defaultsById.get(theme.id))
+    .map(theme => ({ ...theme, cfcUserEdited: true }));
+}
+
+function isPendingTask(value: unknown): value is TaskEventData {
+  if (!isRecord(value)) return false;
+  return ['collision', 'lucky', 'trap', 'card', 'mineTruth', 'mineDare', 'mineTheme'].includes(String(value.type))
+    && (value.initiatorPlayerId === 0 || value.initiatorPlayerId === 1)
+    && (value.executorPlayerId === 0 || value.executorPlayerId === 1)
+    && (value.executionMode === 'directed' || value.executionMode === 'together')
+    && (value.targetPlayerId === 0 || value.targetPlayerId === 1 || value.targetPlayerId === null)
+    && ['task', 'title', 'subtitle', 'color', 'icon', 'taskSourceId'].every(key => typeof value[key] === 'string')
+    && typeof value.moveDelta === 'number' && Number.isFinite(value.moveDelta);
 }
 
 function normalizeMineBoard(input: unknown): MineTile[] {
@@ -390,7 +392,7 @@ function normalizeBingoBoard(input: unknown): BingoBoard | null {
       const task = normalizeTask(cell.task);
       if (!task) return null;
       const completedByValue = cell.completedBy;
-      const completedBy = typeof completedByValue === 'number' ? completedByValue : null;
+      const completedBy = completedByValue === 0 || completedByValue === 1 ? completedByValue : null;
       return {
         task,
         themeId: typeof cell.themeId === 'string' ? cell.themeId : '',
@@ -420,11 +422,11 @@ function normalizeBingoBoard(input: unknown): BingoBoard | null {
   return { size, cells, lines };
 }
 
-function normalizeGameState(saved: unknown): GameState | null {
+export function normalizeGameState(saved: unknown): GameState | null {
   if (!isRecord(saved)) return null;
   const s = saved;
 
-  const themes = normalizeThemes(s.themes);
+  const themes = normalizeThemes(s.themes, s.themesFormat === 'overrides-v1');
   const players = normalizePlayers(s.players).map(p => {
     if (p.themeId === null) return p;
     const theme = themes.find(t => t.id === p.themeId);
@@ -451,14 +453,20 @@ function normalizeGameState(saved: unknown): GameState | null {
     turn: s.turn === 0 || s.turn === 1 ? s.turn : 0,
     players,
     themes,
-    boardMap: Array.isArray(s.boardMap) ? s.boardMap : generateBoardMap(),
-    pathCoords: Array.isArray(s.pathCoords) ? s.pathCoords : generateSpiralPath(),
+    boardMap: Array.isArray(s.boardMap) && s.boardMap.length === 49 &&
+      s.boardMap.every(tile => tile === 'blank' || tile === 'lucky' || tile === 'trap')
+      ? s.boardMap : generateBoardMap(),
+    pathCoords: generateSpiralPath(),
     mineBoard: normalizeMineBoard(s.mineBoard),
     mineSafeProgress: Array.isArray(s.mineSafeProgress)
       ? [Number(s.mineSafeProgress[0]) || 0, Number(s.mineSafeProgress[1]) || 0]
       : [0, 0],
     mineTaskCount: typeof s.mineTaskCount === 'number' ? Math.max(0, Math.floor(s.mineTaskCount)) : 0,
     bingoBoard,
+    boardWinner: safeView === 'game' && (s.boardWinner === 0 || s.boardWinner === 1) ? s.boardWinner : null,
+    pendingTask: safeView !== 'home' && safeView !== 'themes' && isPendingTask(s.pendingTask) ? s.pendingTask : null,
+    pendingPose: safeView === 'pose' && typeof s.pendingPose === 'string' && s.pendingPose.startsWith('/img/') ? s.pendingPose : null,
+    pendingMineChoice: safeView === 'mine' && s.pendingMineChoice === true,
     isRolling: false,
     usedCardKeys: Array.isArray(s.usedCardKeys)
       ? s.usedCardKeys.filter((key): key is string => typeof key === 'string')
@@ -507,6 +515,17 @@ function canStartGameMode(mode: GameMode, players: Player[], themes: Theme[]) {
   if (mode === 'mine') return canStartMineMode(players, themes);
   if (mode === 'board') return canStartWithThemes(players, themes);
   return canStartWithThemeMode(players, themes, 'card');
+}
+
+export function playersForStart(mode: GameMode, players: Player[], themes: Theme[]): Player[] {
+  const themeMode = themeModeOfGame(mode);
+  if (!themeMode) return players;
+  return players.map(player => {
+    if (player.themeId) return player;
+    const available = themes.filter(theme => isThemeAllowed(theme, player.role, themeMode) && theme.tasks.length > 0);
+    const gentle = recommendedStartTheme(available);
+    return gentle ? { ...player, themeId: gentle.id } : player;
+  });
 }
 
 function createRandomTaskEvent(
@@ -565,7 +584,7 @@ export function useGameState() {
   });
 
   useEffect(() => {
-    saveToStorage(STORAGE_KEY, state);
+    saveToStorage(STORAGE_KEY, gameStateForStorage(state));
   }, [state]);
 
   const switchView = useCallback((view: GameState['view']) => {
@@ -596,7 +615,7 @@ export function useGameState() {
 
   /** 云端同步用：整体替换题库（不做合并，冲突时以传入内容为准） */
   const replaceThemes = useCallback((next: Theme[]) => {
-    setState(prev => ({ ...prev, themes: next }));
+    setState(prev => ({ ...prev, themes: normalizeThemes(next, true) }));
   }, []);
 
   const createTheme = useCallback((input: {
@@ -609,12 +628,8 @@ export function useGameState() {
     const desc = (input.desc || '').trim();
     if (!name) return null;
 
-    let createdId: string | null = null;
+    const id = createThemeId(new Set(state.themes.map(theme => theme.id)));
     setState(prev => {
-      const existingIds = new Set(prev.themes.map(t => t.id));
-      const id = createThemeId(existingIds);
-      createdId = id;
-
       return {
         ...prev,
         themes: [
@@ -632,8 +647,8 @@ export function useGameState() {
       };
     });
 
-    return createdId;
-  }, []);
+    return id;
+  }, [state.themes]);
 
   const updateThemeMeta = useCallback((themeId: string, patch: Partial<Pick<Theme, 'name' | 'desc' | 'audience' | 'modes'>>) => {
     setState(prev => ({
@@ -736,34 +751,41 @@ export function useGameState() {
   }, []);
 
   const startGame = useCallback(() => {
-    if (!canStartGameMode(state.gameMode, state.players, state.themes)) return false;
+    const players = playersForStart(state.gameMode, state.players, state.themes);
+    if (!canStartGameMode(state.gameMode, players, state.themes)) return false;
 
     const bingoBoard =
       state.gameMode === 'bingo'
-        ? generateBingoBoard(buildBingoDecks(state.players, state.themes), BINGO_BOARD_SIZE)
+        ? generateBingoBoard(buildBingoDecks(players, state.themes), BINGO_BOARD_SIZE)
         : null;
 
     setState(prev => ({
       ...prev,
       view: MODE_VIEW[prev.gameMode],
       turn: Math.random() < 0.5 ? 0 : 1,
-      players: prev.players.map(p => ({ ...p, step: 0 })),
+      players: players.map(p => ({ ...p, step: 0 })),
       boardMap: generateBoardMap(),
       pathCoords: generateSpiralPath(),
       mineBoard: generateMineBoard(),
       mineSafeProgress: [0, 0],
       mineTaskCount: 0,
       bingoBoard,
+      boardWinner: null,
+      pendingTask: null,
+      pendingPose: null,
+      pendingMineChoice: false,
       isRolling: false,
       usedCardKeys: []
     }));
     return true;
   }, [state.gameMode, state.players, state.themes]);
 
-  const drawCardTask = useCallback((excludeKeys: readonly string[] = []): TaskEventData | null => {
-    // 本局已经抽过的（含卡牌视图自己维护的灰卡记录）一起排除
-    const used = [...(state.usedCardKeys ?? []), ...excludeKeys];
-    return createRandomTaskEvent(state.players, state.themes, state.turn, used);
+  const drawCardTask = useCallback((excludeKeys: readonly string[] = state.usedCardKeys ?? []): TaskEventData | null => {
+    const task = createRandomTaskEvent(state.players, state.themes, state.turn, excludeKeys);
+    if (task && excludeKeys.length === 0 && state.usedCardKeys?.length) {
+      setState(prev => ({ ...prev, usedCardKeys: [] }));
+    }
+    return task;
   }, [state.players, state.themes, state.turn, state.usedCardKeys]);
 
   /** 任何玩法弹出任务时都记一笔，后续抽卡不再重复同一条 */
@@ -832,43 +854,11 @@ export function useGameState() {
 
   const completeBingoCell = useCallback((index: number): BingoCellResult | null => {
     const board = state.bingoBoard;
-    const activePlayer = state.players[state.turn];
-    if (!board || !activePlayer) return null;
-    if (index < 0 || index >= board.cells.length) return null;
-    if (board.cells[index].completedBy !== null) return null;
-
-    const cells = board.cells.map((cell, cellIndex) =>
-      cellIndex === index ? { ...cell, completedBy: activePlayer.id } : cell
-    );
-    const previousCompleted = board.lines.filter(line => line.completed).length;
-    const lines = board.lines.map(line => ({
-      ...line,
-      completed: line.cells.every(cellIndex => cells[cellIndex].completedBy !== null)
-    }));
-    const newLines = lines.filter(line => line.completed).length - previousCompleted;
-
-    let rewardTask: TaskCard | null = null;
-    let rewardThemeName: string | null = null;
-    if (newLines > 0) {
-      const opponent = state.players[state.turn === 0 ? 1 : 0];
-      const opponentTheme = opponent ? state.themes.find(t => t.id === opponent.themeId) : undefined;
-      const ownTheme = state.themes.find(t => t.id === activePlayer.themeId);
-      const rewardTheme = opponentTheme && opponentTheme.tasks.length > 0 ? opponentTheme : ownTheme;
-      if (rewardTheme && rewardTheme.tasks.length > 0) {
-        rewardTask = chooseRandomTask(rewardTheme, state.usedCardKeys);
-        rewardThemeName = rewardTheme.name;
-      }
-    }
-
-    const nextBoard: BingoBoard = { ...board, cells, lines };
-    setState(prev => ({ ...prev, bingoBoard: nextBoard }));
-
-    return {
-      newLines,
-      rewardTask,
-      rewardThemeName,
-      boardComplete: cells.every(cell => cell.completedBy !== null)
-    };
+    if (!board) return null;
+    const done = completeBingoCellOnBoard(board, index, state.turn, state.players, state.themes, state.usedCardKeys);
+    if (!done) return null;
+    setState(prev => ({ ...prev, bingoBoard: done.board }));
+    return done.result;
   }, [state.bingoBoard, state.players, state.themes, state.turn, state.usedCardKeys]);
 
   const restartBingo = useCallback(() => {
@@ -911,77 +901,18 @@ export function useGameState() {
     setState(prev => ({ ...prev, isRolling: rolling }));
   }, []);
 
+  const setBoardWinner = useCallback((boardWinner: number | null) => setState(prev => ({ ...prev, boardWinner })), []);
+  const setPendingTask = useCallback((pendingTask: TaskEventData | null) => setState(prev => ({ ...prev, pendingTask })), []);
+  const setPendingPose = useCallback((pendingPose: string | null) => setState(prev => ({ ...prev, pendingPose })), []);
+  const setPendingMineChoice = useCallback((pendingMineChoice: boolean) => setState(prev => ({ ...prev, pendingMineChoice })), []);
+
   const checkTile = useCallback((landingStep: number): TaskEventData | 'win' | null => {
-    const activePlayer = state.players[state.turn];
-    const opponent = state.players[state.turn === 0 ? 1 : 0];
-    // 落格奖励也走同一份「已抽过」记录，不会反复抽到同一条
-    const usedTasks = state.usedCardKeys ?? [];
-
-    if (landingStep === 48) {
-      return 'win';
-    }
-
-    if (landingStep !== 0 && landingStep === opponent.step) {
-      const theme = state.themes.find(t => t.id === activePlayer.themeId);
-      const task = chooseRewardTask(theme, activePlayer.id, opponent.id, usedTasks);
-      if (!task) return null;
-
-      return buildTaskEvent({
-        type: 'collision',
-        initiatorPlayerId: activePlayer.id,
-        fallbackExecutorPlayerId: opponent.id,
-        title: '亲密追尾',
-        subtitle: `任务来自「${theme?.name || ''}」`,
-        icon: 'handshake',
-        color: 'text-yellow-400',
-        task,
-        taskSourceId: activePlayer.themeId || ''
-      });
-    }
-
-    const tileType = state.boardMap[landingStep];
-
-    if (tileType === 'lucky') {
-      const theme = state.themes.find(t => t.id === activePlayer.themeId);
-      const task = chooseRewardTask(theme, activePlayer.id, opponent.id, usedTasks);
-      if (!task) return null;
-
-      return buildTaskEvent({
-        type: 'lucky',
-        initiatorPlayerId: activePlayer.id,
-        fallbackExecutorPlayerId: opponent.id,
-        title: '幸运时刻',
-        subtitle: `任务来自「${theme?.name || ''}」`,
-        icon: 'favorite',
-        color: 'text-[#FF375F]',
-        task,
-        taskSourceId: activePlayer.themeId || ''
-      });
-    }
-
-    if (tileType === 'trap') {
-      const theme = state.themes.find(t => t.id === opponent.themeId);
-      const task = chooseRewardTask(theme, opponent.id, activePlayer.id, usedTasks);
-      if (!task) return null;
-
-      return buildTaskEvent({
-        type: 'trap',
-        initiatorPlayerId: activePlayer.id,
-        fallbackExecutorPlayerId: activePlayer.id,
-        title: '意外陷阱',
-        subtitle: `任务来自「${theme?.name || ''}」`,
-        icon: 'lock',
-        color: 'text-[#BF5AF2]',
-        task,
-        taskSourceId: opponent.themeId || ''
-      });
-    }
-
-    return null;
+    return resolveBoardTile({ landingStep, players: state.players, themes: state.themes, turn: state.turn, boardMap: state.boardMap, usedTasks: state.usedCardKeys });
   }, [state.players, state.turn, state.themes, state.boardMap, state.usedCardKeys]);
 
   const resolveTask = useCallback((task: TaskEventData, outcome: 'accept' | 'reject') => {
     setState(prev => {
+      if (prev.pendingTask !== task) return prev;
       let nextPlayers = prev.players;
 
       if (outcome === 'accept' && task.moveDelta !== 0) {
@@ -1014,6 +945,8 @@ export function useGameState() {
       return {
         ...prev,
         players: nextPlayers,
+        pendingTask: null,
+        boardWinner: prev.view === 'game' ? nextPlayers.find(player => player.step === 48)?.id ?? null : null,
         turn: prev.turn === 0 ? 1 : 0,
         isRolling: false
       };
@@ -1024,6 +957,10 @@ export function useGameState() {
     setState(prev => ({
       ...prev,
       view: 'home',
+      pendingTask: null,
+      boardWinner: null,
+      pendingPose: null,
+      pendingMineChoice: false,
       turn: 0,
       players: prev.players.map(player => ({ ...player, step: 0 })),
       boardMap: generateBoardMap(),
@@ -1060,6 +997,10 @@ export function useGameState() {
     movePlayer,
     endTurn,
     setIsRolling,
+    setPendingTask,
+    setBoardWinner,
+    setPendingPose,
+    setPendingMineChoice,
     checkTile,
     resolveTask,
     resetGame

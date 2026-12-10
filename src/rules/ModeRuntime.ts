@@ -7,10 +7,9 @@ import {
   useState,
   useSyncExternalStore,
   type Dispatch,
-  type ReactNode,
   type SetStateAction
 } from 'react';
-import type { RoomAction, Seat } from './types';
+import type { RoomAction, RoomSnapshot, Seat } from './types';
 import { seatScopedKey } from './registry';
 
 export interface ModeRuntimeValue {
@@ -24,22 +23,12 @@ export interface ModeRuntimeValue {
   subscribe: (listener: () => void) => () => void;
   getVersion: () => number;
   /** 玩法视图读取共享的 turn / players / themes 用 */
-  snapshot: () => unknown;
+  snapshot: () => RoomSnapshot | null;
   /** 发一个带业务语义的房间动作（拍卖密封出价等） */
   dispatch: (action: RoomAction) => void;
 }
 
-const ModeRuntimeContext = createContext<ModeRuntimeValue | null>(null);
-
-export function ModeRuntimeProvider({
-  value,
-  children
-}: {
-  value: ModeRuntimeValue;
-  children: ReactNode;
-}) {
-  return <ModeRuntimeContext.Provider value={value}>{children}</ModeRuntimeContext.Provider>;
-}
+export const ModeRuntimeContext = createContext<ModeRuntimeValue | null>(null);
 
 /** 联机时判断「现在是不是我的回合」；同屏（无 runtime）永远为 true。 */
 export function useMyTurn(currentTurn: number): boolean {
@@ -58,20 +47,20 @@ export function useModeAuthority(): boolean {
 }
 
 const noopSubscribe = () => () => undefined;
-const noopVersion = () => 0;
+const noSharedValue = () => undefined;
 
 /**
  * 洗牌种子。
  *
- * 联机：直接用房间号——两个设备得到的种子天然相同，各自 `seededShuffle` 出来的
- * 题库 / 卡包 / 牌面布局也就完全一致，**不需要等房主下发**，
- * 从机制上消除了「开局卡在同步」这一类问题。
+ * 联机用房间会话与重开序号洗牌，两台设备得到相同的内容顺序。
  * 同屏：每次进游戏随机一次，保证每局内容不一样。
  */
 export function useDeckSeed(): string {
   const runtime = useModeRuntime();
   const localSeed = useRef(Math.random().toString(36).slice(2, 10)).current;
-  return runtime ? `room:${runtime.roomId}` : `local:${localSeed}`;
+  if (!runtime) return `local:${localSeed}`;
+  const room = runtime.snapshot();
+  return `room:${runtime.roomId}:${room?.roomSessionId ?? ''}:${room?.dataResetSeq ?? 0}`;
 }
 
 /** 结构化克隆下 Set/Map 会丢，统一用标记对象序列化。 */
@@ -100,10 +89,6 @@ export function reviveValue(value: unknown): unknown {
   return value;
 }
 
-function resolveInitial<T>(initial: T | (() => T)): T {
-  return typeof initial === 'function' ? (initial as () => T)() : initial;
-}
-
 /**
  * 与 useState 同签名的共享状态 hook，是「同屏 / 联机共用同一份玩法代码」的关键：
  * - 没有 Provider（非登录态、单机同屏）→ 完全等同于 React useState，行为零变化
@@ -117,47 +102,28 @@ export function useModeState<T>(
 ): [T, Dispatch<SetStateAction<T>>] {
   const runtime = useContext(ModeRuntimeContext);
   const [local, setLocal] = useState<T>(initial);
-  // initial 常是内联对象或箭头函数，放进 ref 才能让 setter 保持和 useState 一样的稳定引用
-  const initialRef = useRef(initial);
-  initialRef.current = initial;
-  // 初值只算一次。像 `() => shuffle(pool)` 这种随机初值，如果每次渲染都重新执行，
-  // 在拿到共享快照之前每帧都会换一批内容——拍卖的拍品「一直变」就是这个原因。
-  const resolvedInitial = useRef<{ value: T } | null>(null);
-  const getInitial = () => {
-    if (resolvedInitial.current === null) {
-      resolvedInitial.current = { value: resolveInitial(initialRef.current) };
-    }
-    return resolvedInitial.current.value;
-  };
-
-  // hooks 数量必须恒定，同屏时也调用，只是订阅空实现
-  useSyncExternalStore(
-    runtime ? runtime.subscribe : noopSubscribe,
-    runtime ? runtime.getVersion : noopVersion,
-    noopVersion
-  );
-
+  const initialValue = useRef(local);
   const scopedKey = scope === 'seat' && runtime ? seatScopedKey(key, runtime.seat) : key;
+  const readShared = useCallback(() => runtime?.get(scopedKey), [runtime, scopedKey]);
+  const sharedValue = useSyncExternalStore(runtime?.subscribe ?? noopSubscribe, readShared, noSharedValue);
 
   useEffect(() => {
     if (!runtime) return;
     if (runtime.get(scopedKey) !== undefined) return;
     // 通常只有权威端写初值，避免访客晚到的初始 patch 覆盖已经进行到一半的状态
-    if (runtime.authority) {
-      runtime.patch(scopedKey, getInitial());
+    if (runtime.authority || scope === 'seat') {
+      runtime.patch(scopedKey, initialValue.current);
       return;
     }
     // 兜底：两端都没判成房主时（座位/主机仲裁异常），没人写初值，
     // 界面就会永远停在「同步中」。3 秒后访客也补一份，至少让游戏能继续。
     const timer = window.setTimeout(() => {
       if (runtime.get(scopedKey) === undefined) {
-        runtime.patch(scopedKey, getInitial());
+        runtime.patch(scopedKey, initialValue.current);
       }
     }, 3000);
     return () => window.clearTimeout(timer);
-    // 只在挂载时补一次初值；后续由房间快照驱动
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scopedKey]);
+  }, [runtime, scopedKey, scope]);
 
   const setValue = useCallback(
     (next: SetStateAction<T>) => {
@@ -166,7 +132,7 @@ export function useModeState<T>(
         return;
       }
       const raw = runtime.get(scopedKey);
-      const current = (raw === undefined ? getInitial() : raw) as T;
+      const current = (raw === undefined ? initialValue.current : raw) as T;
       const value = typeof next === 'function' ? (next as (prev: T) => T)(current) : next;
       runtime.patch(scopedKey, value);
     },
@@ -175,7 +141,6 @@ export function useModeState<T>(
 
   if (!runtime) return [local, setLocal];
 
-  const raw = runtime.get(scopedKey);
-  const value = (raw === undefined ? getInitial() : raw) as T;
+  const value = (sharedValue === undefined ? initialValue.current : sharedValue) as T;
   return [value, setValue];
 }

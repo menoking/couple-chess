@@ -52,6 +52,15 @@ function cancelScheduledSave(): void {
   idleSaveKind = null;
 }
 
+if (typeof window !== 'undefined') {
+  window.addEventListener?.('pagehide', flushPendingSave);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flushPendingSave();
+    });
+  }
+}
+
 export function flushPendingSave(): void {
   if (pendingSaves.size === 0) return;
   const entries = [...pendingSaves.entries()];
@@ -67,8 +76,10 @@ export function flushPendingSave(): void {
 
 export function loadFromStorage<T>(key: string, defaultValue: T): T {
   try {
+    const resolvedKey = resolveKey(key);
+    if (pendingSaves.has(resolvedKey)) return pendingSaves.get(resolvedKey) as T;
     migrateLegacyKey(key);
-    const item = localStorage.getItem(resolveKey(key));
+    const item = localStorage.getItem(resolvedKey);
     return item ? JSON.parse(item) : defaultValue;
   } catch (error) {
     console.error('Error loading from localStorage:', error);
@@ -125,6 +136,7 @@ export function resetLocalState(): void {
   pendingSaves.clear();
   try {
     localStorage.removeItem(resolveKey('couples-ludo-game-state'));
+    if (!isSandbox) localStorage.removeItem('couples-ludo-game-state');
   } catch (error) {
     console.error('Error resetting local state:', error);
   }
@@ -149,6 +161,13 @@ export interface LocalBackup {
   entries: Record<string, string>;
 }
 
+// 身份和联机缓存仅适用于本设备。恢复它们会让两台设备争用同一席位。
+function isPortableKey(key: string): boolean {
+  return key.length > 0 && key !== 'device-id' && !key.startsWith('sandbox:') &&
+    !key.startsWith('room-snapshot:') && !key.startsWith('themes:push:') &&
+    !key.startsWith('cloud-theme-edits:') && !key.startsWith('cfc:');
+}
+
 /** 导出当前命名空间下可备份的数据 */
 export function exportLocalBackup(): LocalBackup {
   const entries: Record<string, string> = {};
@@ -158,8 +177,10 @@ export function exportLocalBackup(): LocalBackup {
       const rawKey = localStorage.key(i);
       if (!rawKey) continue;
       if (!rawKey.startsWith(SCOPE_PREFIX)) continue;
+      const key = rawKey.slice(SCOPE_PREFIX.length);
+      if (!isPortableKey(key)) continue;
       const value = localStorage.getItem(rawKey);
-      if (value !== null) entries[rawKey.slice(SCOPE_PREFIX.length)] = value;
+      if (value !== null) entries[key] = value;
     }
   } catch (error) {
     console.error('Error exporting localStorage:', error);
@@ -174,11 +195,15 @@ export function exportLocalBackup(): LocalBackup {
 
 /** 导入备份，返回成功写入的条目数 */
 export function importLocalBackup(backup: LocalBackup): number {
-  if (!backup || backup.version !== 1 || typeof backup.entries !== 'object') {
+  if (!backup || backup.version !== 1 || !backup.entries || typeof backup.entries !== 'object' || Array.isArray(backup.entries)) {
     throw new Error('备份文件格式不正确');
   }
   let count = 0;
+  if (Object.values(backup.entries).some(value => typeof value !== 'string')) {
+    throw new Error('备份条目格式不正确');
+  }
   for (const [key, value] of Object.entries(backup.entries)) {
+    if (!isPortableKey(key)) continue;
     try {
       const resolvedKey = `${SCOPE_PREFIX}${key}`;
       pendingSaves.delete(resolvedKey);

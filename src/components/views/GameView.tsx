@@ -1,6 +1,7 @@
 import { useModeRuntime, useModeState } from '../../rules/ModeRuntime';
 import { diagLog } from '../../cloud/diagnostics';
-import { useCallback, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { motionDelay } from '../motion';
 import { Player, PathCoord, TileType, TaskEventData } from '../../types';
 import { GameBoard } from '../GameBoard';
 import { Dice } from '../Dice';
@@ -13,6 +14,7 @@ interface GameViewProps {
   pathCoords: PathCoord[];
   currentTurn: number;
   isRolling: boolean;
+  blocked?: boolean;
   onMove: (steps: number) => void;
   onCheckTile: (landingStep: number) => TaskEventData | 'win' | null;
   onEndTurn: () => void;
@@ -28,6 +30,7 @@ export function GameView({
   pathCoords,
   currentTurn,
   isRolling,
+  blocked = false,
   onMove,
   onCheckTile,
   onEndTurn,
@@ -45,10 +48,13 @@ export function GameView({
   // 落格结算只由房主执行。骰子结果是共享的，两端都会收到「摇骰完成」回调，
   // 靠「谁摇的」比较容易因座位/时序出错，直接锁死在权威端最稳。
   const isAuthority = runtime?.authority ?? true;
+  const [visualStep, setVisualStep] = useState<number | null>(null);
   const settledStamp = useRef('');
+  const timer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
 
   const handleRoll = useCallback(() => {
-    if (isRolling || isMoving || diceResult) return;
+    if (blocked || isRolling || isMoving || diceResult) return;
     // 联机时只有当前回合方可以摇骰子
     if (mySeat !== null && currentTurn !== mySeat) return;
 
@@ -60,11 +66,11 @@ export function GameView({
       navigator.vibrate(20);
     }
 
-    setTimeout(() => {
+    timer.current = window.setTimeout(() => {
       setDiceResult(result);
       onSetRolling(false);
-    }, 1000);
-  }, [isRolling, isMoving, diceResult, onSetRolling, mySeat, currentTurn, setDiceToken]);
+    }, motionDelay(300));
+  }, [blocked, isRolling, isMoving, diceResult, onSetRolling, mySeat, currentTurn, setDiceToken, setDiceResult]);
 
   const handleRollComplete = useCallback(() => {
     if (!diceResult) return;
@@ -79,25 +85,27 @@ export function GameView({
       const landingStep = calculateNewPosition(players[currentTurn].step, diceResult);
       setIsMoving(true);
 
-      const moveDelayMs = 220;
+      const moveDelayMs = motionDelay(110);
       let movedSteps = 0;
       let currentStep = players[currentTurn].step;
       let direction: 1 | -1 = currentStep === 48 ? -1 : 1;
 
       const stepOnce = () => {
         currentStep += direction;
-        onMove(direction);
+        setVisualStep(currentStep);
         movedSteps += 1;
 
         if (currentStep === 48) direction = -1;
         if (currentStep === 0) direction = 1;
 
         if (movedSteps < diceResult) {
-          setTimeout(stepOnce, moveDelayMs);
+          timer.current = window.setTimeout(stepOnce, moveDelayMs);
           return;
         }
 
-        setTimeout(() => {
+        timer.current = window.setTimeout(() => {
+          onMove(diceResult);
+          setVisualStep(null);
           const tileCheck = onCheckTile(landingStep);
 
           if (tileCheck === 'win') {
@@ -113,12 +121,12 @@ export function GameView({
         }, moveDelayMs);
       };
 
-      setTimeout(stepOnce, moveDelayMs);
+      timer.current = window.setTimeout(stepOnce, moveDelayMs);
     }
-  }, [diceResult, diceToken, isAuthority, players, currentTurn, onMove, onCheckTile, onWin, onTaskTrigger, onEndTurn]);
+  }, [diceResult, diceToken, isAuthority, players, currentTurn, onMove, onCheckTile, onWin, onTaskTrigger, onEndTurn, setDiceResult, setIsMoving]);
 
   const activePlayer = players[currentTurn];
-  const turnNumber = Math.floor(Math.max(...players.map(p => p.step)) / 4) + 1;
+  const canRoll = !blocked && !isRolling && !isMoving && !diceResult && (mySeat === null || currentTurn === mySeat);
 
   return (
     <div className="mobile-game-screen fixed inset-x-0 top-0 bottom-0 z-50 bg-black flex flex-col">
@@ -130,6 +138,7 @@ export function GameView({
       <div className="relative z-10 flex flex-col h-full max-w-[430px] mx-auto w-full">
         <header className="mobile-screen-header py-2 px-4 flex items-center gap-3 shrink-0">
           <button
+            aria-label="返回主页"
             onClick={onBack}
             className="w-10 h-10 rounded-full bg-white/10 flex items-center justify-center ios-btn border border-white/5"
           >
@@ -148,7 +157,7 @@ export function GameView({
                 <span className="text-xs font-bold">男方</span>
               </div>
               <div className="text-[10px] font-bold text-gray-500 uppercase tracking-widest px-2">
-                Turn {turnNumber}
+                当前回合
               </div>
               <div
                 className={`flex items-center gap-2 px-3 py-1.5 rounded-full transition-all duration-300 ${
@@ -169,26 +178,27 @@ export function GameView({
           <GameBoard
             boardMap={boardMap}
             pathCoords={pathCoords}
-            players={players}
+            players={visualStep === null ? players : players.map(p => p.id === currentTurn ? { ...p, step: visualStep } : p)}
             currentTurn={currentTurn}
           />
         </div>
 
         <div className="mx-4 mb-2 h-[clamp(176px,30dvh,244px)] ios-glass rounded-[clamp(20px,4dvh,32px)] flex flex-col items-center justify-center py-4 px-6 border border-white/10 shadow-2xl shrink-0">
           <div
-            className={`text-sm font-medium mb-3 text-center animate-pulse ${
+            role="status"
+            className={`text-sm font-medium mb-3 text-center ${
               currentTurn === 0 ? 'text-[#0A84FF]' : 'text-[#FF375F]'
             }`}
           >
-            {activePlayer.name}回合：点击骰子
+            {isRolling ? '正在掷骰…' : diceResult ? '掷出 ' + diceResult + ' 点' : activePlayer.name + '回合，点击骰子'}
           </div>
-          <div onClick={handleRoll}>
+          <button type="button" aria-label="掷骰子" disabled={!canRoll} onClick={handleRoll} className="dice-button">
             <Dice
               isRolling={isRolling}
               result={diceResult}
               onRollComplete={handleRollComplete}
             />
-          </div>
+          </button>
         </div>
       </div>
     </div>

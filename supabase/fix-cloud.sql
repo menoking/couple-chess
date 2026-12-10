@@ -32,13 +32,28 @@ create or replace function public.is_space_member(p_space uuid)
 returns boolean
 language sql
 security definer
+set search_path = ''
 stable
 as $$
-  select exists (
+  select not exists (select 1 from auth.users u where u.id = p_space) and exists (
     select 1 from public.space_members m
     where m.space_id = p_space and m.user_id = auth.uid()
   );
 $$;
+
+alter table public.space_members enable row level security;
+-- 旧客户端可以由创建者登记自己，其他成员只走邀请码 RPC。
+drop policy if exists members_insert on public.space_members;
+do $migration$
+begin
+  if to_regclass('public.spaces') is not null then
+    execute 'create policy members_insert on public.space_members for insert
+      with check (user_id = auth.uid() and exists (
+        select 1 from public.spaces s where s.id = space_id and s.created_by = auth.uid()
+      ))';
+  end if;
+end;
+$migration$;
 
 alter table public.space_data enable row level security;
 
@@ -55,4 +70,24 @@ create policy data_owner_all on public.space_data
   with check (space_id = auth.uid());
 
 -- 刷新 PostgREST 的表/关系缓存（PGRST200 / PGRST205 多半就是缓存没更新）
+
+-- Realtime 在加入私有频道时检查这些策略。账号 UUID 后必须跟分隔符。
+drop policy if exists cfc_room_read on realtime.messages;
+create policy cfc_room_read on realtime.messages for select to authenticated
+using (
+  extension in ('broadcast', 'presence') and (
+    (select realtime.topic()) = 'cfc-space-rooms-' || (select auth.uid())::text or
+    (select realtime.topic()) like 'cfc-room-' || (select auth.uid())::text || '-%'
+  )
+);
+
+drop policy if exists cfc_room_send on realtime.messages;
+create policy cfc_room_send on realtime.messages for insert to authenticated
+with check (
+  extension in ('broadcast', 'presence') and (
+    (select realtime.topic()) = 'cfc-space-rooms-' || (select auth.uid())::text or
+    (select realtime.topic()) like 'cfc-room-' || (select auth.uid())::text || '-%'
+  )
+);
+
 notify pgrst, 'reload schema';

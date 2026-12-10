@@ -167,6 +167,10 @@ export interface GameState {
   mineTaskCount?: number;
   bingoBoard: BingoBoard | null;
   isRolling: boolean;
+  pendingTask?: TaskEventData | null;
+  pendingMineChoice?: boolean;
+  pendingPose?: string | null;
+  boardWinner?: number | null;
   /**
    * 本局已经抽过的任务 key（文本 + 步数）。
    * 飞行棋 / 扫雷 / Bingo / 卡牌共用同一份记录，抽过的不会再抽到；

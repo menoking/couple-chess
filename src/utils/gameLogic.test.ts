@@ -51,6 +51,15 @@ describe('minesweeper rules', () => {
     expect(result?.completed).toBe(true);
   });
 
+  it('keeps the first player’s points when the next click opens a neighboring region', () => {
+    const first = revealMineBoard(boardWith([0]), 1, 0)!;
+    const second = revealMineBoard(first.board, 35, 1)!;
+    expect(second.revealedIndices).not.toContain(1);
+    expect(second.board[1].revealedBy).toBe(0);
+    expect(mineScores(second.board)).toEqual([1, 34]);
+    expect(revealMineBoard(second.board, 0, 0)).toBeNull();
+  });
+
   it('does not reveal flagged cells and lets the current player toggle a flag', () => {
     const board = boardWith([0]);
     const flagged = toggleMineFlag(board, 0, 1)!;
