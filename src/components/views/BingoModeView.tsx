@@ -94,10 +94,11 @@ export function BingoModeView({
         targetPlayerId: pendingRule.targetPlayerId,
         executionMode: pendingRule.executionMode,
         title: 'Bingo 任务',
-        subtitle: `任务来自「${pendingTheme?.name || '情侣任务'}」`,
+        subtitle: `任务来自「${pendingCell.task.sourceThemeName ?? pendingTheme?.name ?? '情侣任务'}」`,
         icon: 'sparkles',
         color: activePlayer.id === 0 ? 'text-[#0A84FF]' : 'text-[#FF375F]',
         task: formatTaskInstruction(pendingCell.task.text, pendingRule),
+        themeName: pendingCell.task.sourceThemeName ?? pendingTheme?.name,
         taskSourceId: pendingCell.themeId,
         moveDelta: 0
       }
@@ -252,7 +253,7 @@ export function BingoModeView({
                   type="button"
                   disabled={blocked}
                   onClick={() => { if (canAct) setPendingIndex(index); }}
-                  aria-label={isDone ? `第 ${index + 1} 格已完成` : `第 ${index + 1} 格，${theme?.name || '任务'}`}
+                  aria-label={isDone ? `第 ${index + 1} 格已完成` : `第 ${index + 1} 格，${cell.task.sourceThemeName ?? theme?.name ?? '任务'}`}
                   className={`relative flex aspect-square flex-col items-center justify-center gap-1 rounded-2xl border p-1.5 transition-all ios-btn disabled:opacity-40 ${
                     isDone
                       ? 'border-white/10 bg-black/40'
@@ -275,7 +276,7 @@ export function BingoModeView({
                           isMaleOwner ? 'text-[#64B5FF]' : 'text-[#FF7A96]'
                         }`}
                       >
-                        {theme?.name || '任务'}
+                        {cell.task.sourceThemeName ?? theme?.name ?? '任务'}
                       </span>
                       <Grid3x3 size={13} className="text-gray-600" />
                     </>

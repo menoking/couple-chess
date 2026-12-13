@@ -88,6 +88,7 @@ export function buildTaskEvent(input: {
   color: string;
   task: TaskCard;
   taskSourceId: string;
+  themeName?: string;
 }): TaskEventData {
   const rule = resolveTaskRule(input.task, input.fallbackExecutorPlayerId);
   return {
@@ -103,6 +104,7 @@ export function buildTaskEvent(input: {
     task: formatTaskInstruction(input.task.text, rule),
     sourceTaskText: input.task.text,
     taskSourceId: input.taskSourceId,
+    themeName: input.task.sourceThemeName ?? input.themeName,
     moveDelta: input.task.moveDelta
   };
 }
@@ -155,6 +157,7 @@ export function createMineTaskEvent(
       icon: 'message-question',
       color: 'text-[#64D2FF]',
       task: { ...task, moveDelta: 0 },
+      themeName: theme.name,
       taskSourceId: theme.id
     });
   }
@@ -169,6 +172,7 @@ export function createMineTaskEvent(
       icon: 'flame',
       color: 'text-[#FF9F0A]',
       task: { ...task, moveDelta: 0 },
+      themeName: theme.name,
       taskSourceId: theme.id
     });
   }
@@ -178,10 +182,11 @@ export function createMineTaskEvent(
     initiatorPlayerId: winnerId,
     fallbackExecutorPlayerId: loserId,
     title: '主题任务',
-    subtitle: `${selectedPrefix}，任务来自「${theme.name}」`,
+    subtitle: `${selectedPrefix}，任务来自「${task.sourceThemeName ?? theme.name}」`,
     icon: 'sparkles',
     color: player.role === 'male' ? 'text-[#0A84FF]' : 'text-[#FF375F]',
     task: { ...task, moveDelta: 0 },
+    themeName: theme.name,
     taskSourceId: theme.id
   });
 }
@@ -212,10 +217,11 @@ export function resolveBoardTile(input: {
       initiatorPlayerId: activePlayer.id,
       fallbackExecutorPlayerId: opponent.id,
       title: '亲密追尾',
-      subtitle: `任务来自「${theme?.name || ''}」`,
+      subtitle: `任务来自「${task.sourceThemeName ?? theme?.name ?? ''}」`,
       icon: 'handshake',
       color: 'text-yellow-400',
       task,
+      themeName: theme?.name,
       taskSourceId: activePlayer.themeId || ''
     });
   }
@@ -230,10 +236,11 @@ export function resolveBoardTile(input: {
       initiatorPlayerId: activePlayer.id,
       fallbackExecutorPlayerId: opponent.id,
       title: '幸运时刻',
-      subtitle: `任务来自「${theme?.name || ''}」`,
+      subtitle: `任务来自「${task.sourceThemeName ?? theme?.name ?? ''}」`,
       icon: 'favorite',
       color: 'text-[#FF375F]',
       task,
+      themeName: theme?.name,
       taskSourceId: activePlayer.themeId || ''
     });
   }
@@ -247,10 +254,11 @@ export function resolveBoardTile(input: {
       initiatorPlayerId: activePlayer.id,
       fallbackExecutorPlayerId: activePlayer.id,
       title: '意外陷阱',
-      subtitle: `任务来自「${theme?.name || ''}」`,
+      subtitle: `任务来自「${task.sourceThemeName ?? theme?.name ?? ''}」`,
       icon: 'lock',
       color: 'text-[#BF5AF2]',
       task,
+      themeName: theme?.name,
       taskSourceId: opponent.themeId || ''
     });
   }
@@ -290,7 +298,7 @@ export function completeBingoCellOnBoard(
     const rewardTheme = opponentTheme && opponentTheme.tasks.length > 0 ? opponentTheme : ownTheme;
     if (rewardTheme && rewardTheme.tasks.length > 0) {
       rewardTask = chooseRandomTask(rewardTheme, usedTasks);
-      rewardThemeName = rewardTheme.name;
+      rewardThemeName = rewardTask?.sourceThemeName ?? rewardTheme.name;
     }
   }
 

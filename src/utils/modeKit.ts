@@ -91,7 +91,7 @@ export function collectThemeTasks(players: Player[], themes: Theme[]): ThemeTask
     const theme = themes.find(t => t.id === player.themeId);
     if (!theme) continue;
     for (const task of theme.tasks) {
-      entries.push({ task, themeId: theme.id, themeName: theme.name, playerId: player.id });
+      entries.push({ task, themeId: theme.id, themeName: task.sourceThemeName ?? theme.name, playerId: player.id });
     }
   }
   return entries;

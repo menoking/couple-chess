@@ -33,9 +33,7 @@ export function reduceBoardRoll(
   const landing = calculateNewPosition(from, result);
   steps[seat] = landing;
   const usedTasks = (state.data['cards.drawn'] as string[] | undefined) ?? [];
-  const theme = buildMergedTheme(state.cardPool.map(card => ({
-    text: card.task, executor: card.executor ?? 'both', moveDelta: card.moveDelta ?? 0
-  })), ['board']);
+  const theme = buildMergedTheme(state.cardPool, ['board']);
   const players = buildOnlinePlayers(state.roles, MERGED_THEME_ID).map(player => ({ ...player, step: steps[player.id] }));
   const tile = resolveBoardTile({ landingStep: landing, players, themes: [theme], turn: seat, boardMap: board, usedTasks });
   const nextTurn = tile ? seat : otherSeat(seat);

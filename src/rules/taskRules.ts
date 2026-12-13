@@ -116,6 +116,7 @@ export function rewardCandidates<T>(
 /** 所选卡包没有合适方向时使用，保证奖励永远不会反过来惩罚胜方。 */
 export function createRewardFallbackTask(): TaskCard {
   return {
+    sourceThemeName: '胜者奖励',
     text: '接受方选择一项奖励：执行方为接受方倒一杯饮品，或为接受方按揉肩膀三分钟',
     executor: 'both',
     moveDelta: 0

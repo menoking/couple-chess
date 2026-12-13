@@ -120,6 +120,8 @@ export type TaskExecutor = 'female' | 'male' | 'both' | 'together';
 export type TaskExecutionMode = 'directed' | 'together';
 
 export interface TaskCard {
+  /** Original pack label for tasks in a merged deck. Never part of the draw key. */
+  sourceThemeName?: string;
   text: string;
   executor: TaskExecutor;
   moveDelta: number;

@@ -17,7 +17,8 @@ const DEFAULT_THEME_NAME: Record<string, string> = Object.fromEntries(
  */
 function resolveThemeName(record: Record<string, unknown>): string {
   const candidates: string[] = [];
-  if (typeof record.themeName === 'string') candidates.push(record.themeName);
+  // Explicit pack names can themselves look like IDs (e.g. a custom "date_night").
+  if (typeof record.themeName === 'string' && record.themeName.trim()) return record.themeName.trim();
   if (typeof record.subtitle === 'string') {
     const matched = record.subtitle.match(/来自「([^」]+)」/);
     if (matched?.[1]) candidates.push(matched[1]);
@@ -35,7 +36,7 @@ function resolveThemeName(record: Record<string, unknown>): string {
     if (/^[a-z][a-z0-9]*(_[a-z0-9]+)+$/i.test(trimmed)) continue;
     return trimmed;
   }
-  return '双端合并卡包';
+  return '来源未记录';
 }
 
 export const FALLBACK_CARD: OnlineCard = {

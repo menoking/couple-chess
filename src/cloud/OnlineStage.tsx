@@ -8,7 +8,6 @@ import type {
   MineTaskChoice,
   MineTile,
   Player,
-  TaskCard,
   TaskEventData,
   Theme,
   TileType
@@ -579,6 +578,9 @@ export function OnlineStage(props: OnlineStageProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [snap?.roomSessionId, snap?.picks[mySeat].locked, mySeat, recommendedThemeId]);
 
+  const mergedTheme = useMemo(() => buildMergedTheme(resolvedCardPool, ALL_THEME_MODES), [resolvedCardPool]);
+  const onlineThemes = useMemo<Theme[]>(() => [mergedTheme, ...themes], [mergedTheme, themes]);
+
   // 权威端生成一次棋盘类共享数据，两台设备看到同一份
   useEffect(() => {
     if (!isHost || !snap?.lobbyLocked || shared.status !== 'playing') return;
@@ -586,23 +588,9 @@ export function OnlineStage(props: OnlineStageProps) {
     if (mode === 'board' && data['stage.boardMap'] === undefined) shared.runtime.patch('stage.boardMap', generateBoardMap());
     if (mode === 'mine' && data['stage.mineBoard'] === undefined) shared.runtime.patch('stage.mineBoard', generateMineBoard());
     if (mode === 'bingo' && data['stage.bingoBoard'] === undefined) {
-      const tasks: TaskCard[] = resolvedCardPool.map(card => ({
-        text: card.task,
-        executor: card.executor ?? 'both',
-        moveDelta: card.moveDelta ?? 0
-      }));
-      shared.runtime.patch('stage.bingoBoard', generateBingoBoard([{ themeId: MERGED_THEME_ID, tasks }], BINGO_BOARD_SIZE));
+      shared.runtime.patch('stage.bingoBoard', generateBingoBoard([{ themeId: MERGED_THEME_ID, tasks: mergedTheme.tasks }], BINGO_BOARD_SIZE));
     }
-  }, [mode, isHost, snap, shared.status, shared.runtime, resolvedCardPool]);
-
-  const onlineThemes = useMemo<Theme[]>(() => {
-    const tasks: TaskCard[] = resolvedCardPool.map(card => ({
-      text: card.task,
-      executor: card.executor ?? 'both',
-      moveDelta: card.moveDelta ?? 0
-    }));
-    return [buildMergedTheme(tasks, ALL_THEME_MODES), ...themes];
-  }, [resolvedCardPool, themes]);
+  }, [mode, isHost, snap, shared.status, shared.runtime, mergedTheme]);
 
   const players = useMemo<Player[]>(() => {
     const steps = (snap?.data['stage.steps'] as number[] | undefined) ?? [0, 0];

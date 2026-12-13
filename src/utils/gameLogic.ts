@@ -13,7 +13,7 @@ export interface BingoDeck {
   tasks: TaskCard[];
 }
 
-const BINGO_FALLBACK_TASK: TaskCard = { text: '亲一下对方，说一句喜欢', executor: 'both', moveDelta: 0 };
+const BINGO_FALLBACK_TASK: TaskCard = { sourceThemeName: 'Bingo 默认任务', text: '亲一下对方，说一句喜欢', executor: 'both', moveDelta: 0 };
 
 export function generateSpiralPath(): PathCoord[] {
   const path: PathCoord[] = [];

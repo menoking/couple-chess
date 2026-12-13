@@ -1,5 +1,5 @@
 import type { Player, Theme } from '../types';
-import type { Role, Seat } from './types';
+import type { OnlineCard, Role, Seat } from './types';
 
 /** 性别 = 座位身份：男方恒坐 0 号位，女方恒坐 1 号位。 */
 export const seatOfRole = (role: Role): Seat => (role === 'male' ? 0 : 1);
@@ -60,14 +60,19 @@ export function buildOnlinePlayers(roles: [Role, Role], mergedThemeId: string | 
 export const MERGED_THEME_ID = '__online-merged__';
 
 /** 把双方选中的卡包合成一个公共主题，供 24 个玩法用同一套 props 读取。 */
-export function buildMergedTheme(tasks: Theme['tasks'], allModes: Theme['modes']): Theme {
+export function buildMergedTheme(pool: readonly OnlineCard[], allModes: Theme['modes']): Theme {
   return {
     id: MERGED_THEME_ID,
     name: '双端合并卡包',
     desc: '两台设备各自选择后合并锁定的公共题库',
     audience: 'common',
     modes: allModes,
-    tasks,
+    tasks: pool.map(card => ({
+      text: card.task,
+      executor: card.executor ?? 'both',
+      moveDelta: card.moveDelta ?? 0,
+      sourceThemeName: card.themeName
+    })),
     tags: []
   };
 }

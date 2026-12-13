@@ -548,7 +548,7 @@ function createRandomTaskEvent(
     initiatorPlayerId: player.id,
     fallbackExecutorPlayerId: opponent.id,
     title: '任务卡牌',
-    subtitle: `任务来自「${theme.name}」`,
+    subtitle: `任务来自「${task.sourceThemeName ?? theme.name}」`,
     icon: 'sparkles',
     color: player.role === 'male' ? 'text-[#0A84FF]' : 'text-[#FF375F]',
     task,

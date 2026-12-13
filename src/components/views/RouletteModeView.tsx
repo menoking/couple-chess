@@ -248,7 +248,7 @@ export function RouletteModeView({
       if (picked) {
         setBonusTask(picked.item);
         setBonusUsed(picked.used);
-        setBonusThemeName(selectedTheme?.name ?? null);
+        setBonusThemeName(picked.item.sourceThemeName ?? selectedTheme?.name ?? null);
       } else {
         setBonusTask(null);
         setBonusThemeName(null);
