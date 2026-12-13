@@ -1,14 +1,15 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ArrowLeft, Sparkles, User, UserRound } from 'lucide-react';
 import { PathCoord, Player, TileType } from '../../types';
 import type { Seat } from '../../rules/types';
 import type { BoardRoll } from '../../rules/boardRoll';
-import { calculateNewPosition } from '../../utils/gameLogic';
 import { GameBoard } from '../GameBoard';
 import { Dice } from '../Dice';
+import { BOARD_TIMING, playBoardSteps } from '../boardMotion';
 import { motionDelay } from '../motion';
 
 interface OnlineBoardViewProps {
+  cardGate: React.ReactNode;
   players: Player[];
   pathCoords: PathCoord[];
   boardMap: TileType[];
@@ -22,40 +23,37 @@ interface OnlineBoardViewProps {
 }
 
 export function OnlineBoardView({
-  players, pathCoords, boardMap, mySeat, currentTurn: turn, pendingCards, winner, roll, onRoll, onBack
+  cardGate, players, pathCoords, boardMap, mySeat, currentTurn, pendingCards, winner: settledWinner, roll, onRoll, onBack
 }: OnlineBoardViewProps) {
   const token = roll?.token ?? 0;
   const face = roll?.result ?? 0;
   const seat = roll?.seat;
   const from = roll?.from;
   const [pending, setPending] = useState(false);
-  const [animation, setAnimation] = useState<{ seat: Seat; step: number; spinning: boolean } | null>(null);
-  // A restored room shows its settled board immediately. Only animate new rolls.
-  const lastToken = useRef(token);
+  // Gate the card on the very first render of a new snapshot, before effects run.
+  // Restoring a saved room starts at its settled token without replaying the roll.
+  const [finishedToken, setFinishedToken] = useState(token);
+  const [frame, setFrame] = useState<{ token: number; step: number; spinning: boolean } | null>(null);
+  const playing = token !== finishedToken && seat !== undefined && from !== undefined;
+  const turn = playing ? seat : currentTurn;
+  const winner = playing ? null : settledWinner;
+  const step = frame?.token === token ? frame.step : from;
+  const spinning = playing && (frame?.token !== token || frame.spinning);
   useEffect(() => {
-    if (token === lastToken.current) return;
-    lastToken.current = token;
     setPending(false);
-    if (seat === undefined || from === undefined || motionDelay(1) === 0) {
-      setAnimation(null);
-      return;
-    }
-    const origin = from;
-    const actor = seat;
-    setAnimation({ seat: actor, step: origin, spinning: true });
-    let offset = 0;
-    let timer = window.setTimeout(advance, 280);
-    function advance() {
-      offset += 1;
-      if (offset > face) {
-        setAnimation(null);
-        return;
-      }
-      setAnimation({ seat: actor, step: calculateNewPosition(origin, offset), spinning: false });
-      timer = window.setTimeout(advance, 110);
-    }
-    return () => window.clearTimeout(timer);
-  }, [token, seat, from, face]);
+    if (!playing || from === undefined) return;
+    let cancelSteps: (() => void) | undefined;
+    const timer = window.setTimeout(() => {
+      setFrame({ token, step: from, spinning: false });
+      cancelSteps = playBoardSteps(from, face,
+        step => setFrame({ token, step, spinning: false }),
+        () => setFinishedToken(token));
+    }, motionDelay(BOARD_TIMING.spin));
+    return () => {
+      window.clearTimeout(timer);
+      cancelSteps?.();
+    };
+  }, [token, playing, from, face]);
 
   // A disconnected guest can retry the same token without advancing twice.
   useEffect(() => {
@@ -64,19 +62,19 @@ export function OnlineBoardView({
     return () => window.clearTimeout(timer);
   }, [pending]);
 
-  const canRoll = turn === mySeat && winner === null && pendingCards === 0 && !animation && !pending;
+  const canRoll = turn === mySeat && winner === null && pendingCards === 0 && !playing && !pending;
   const handleRoll = () => {
     if (!canRoll) return;
     setPending(true);
     onRoll();
   };
-  const boardPlayers = animation
-    ? players.map(p => p.id === animation.seat ? { ...p, step: animation.step } : p)
+  const boardPlayers = playing && step !== undefined
+    ? players.map(p => p.id === seat ? { ...p, step } : p)
     : players;
   const activePlayer = players[turn];
   const turnNumber = Math.floor(token / 2) + 1;
-  const feedback = winner !== null ? '对局结束' : pending ? '正在掷骰…' : animation
-    ? (animation.spinning ? '正在掷骰…' : `掷出 ${face} 点`)
+  const feedback = winner !== null ? '对局结束' : pending ? '正在掷骰…' : playing
+    ? (spinning ? '正在掷骰…' : `掷出 ${face} 点`)
     : pendingCards ? '等待任务确认' : turn === mySeat ? '轮到你了，点击骰子' : `等 ${activePlayer?.name ?? '对方'} 掷骰`;
 
   return (
@@ -147,10 +145,11 @@ export function OnlineBoardView({
             {feedback}
           </div>
           <button type="button" aria-label="掷骰子" disabled={!canRoll} onClick={handleRoll} className="dice-button">
-            <Dice isRolling={pending || Boolean(animation?.spinning)} result={face || null} />
+            <Dice isRolling={pending || spinning} result={face || null} />
           </button>
         </div>
       </div>
+      {!playing && cardGate}
     </div>
   );
 }

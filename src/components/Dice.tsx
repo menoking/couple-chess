@@ -1,6 +1,4 @@
 import { useEffect, useRef } from 'react';
-import { motionDelay } from './motion';
-
 interface DiceProps {
   isRolling: boolean;
   result: number | null;
@@ -31,11 +29,7 @@ export function Dice({ isRolling, result, onRollComplete }: DiceProps) {
       cubeRef.current.style.transform = `translateZ(-40px) ${ROTATIONS[result]}`;
 
       if (!onRollCompleteRef.current) return;
-      const timer = setTimeout(() => {
-        onRollCompleteRef.current?.();
-      }, motionDelay(160));
-
-      return () => clearTimeout(timer);
+      onRollCompleteRef.current();
     }
   }, [isRolling, result]);
 

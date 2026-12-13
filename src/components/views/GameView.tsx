@@ -1,6 +1,7 @@
 import { useModeRuntime, useModeState } from '../../rules/ModeRuntime';
 import { diagLog } from '../../cloud/diagnostics';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { BOARD_TIMING, playBoardSteps } from '../boardMotion';
 import { motionDelay } from '../motion';
 import { Player, PathCoord, TileType, TaskEventData } from '../../types';
 import { GameBoard } from '../GameBoard';
@@ -51,7 +52,11 @@ export function GameView({
   const [visualStep, setVisualStep] = useState<number | null>(null);
   const settledStamp = useRef('');
   const timer = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(timer.current), []);
+  const cancelSteps = useRef<(() => void) | undefined>(undefined);
+  useEffect(() => () => {
+    window.clearTimeout(timer.current);
+    cancelSteps.current?.();
+  }, []);
 
   const handleRoll = useCallback(() => {
     if (blocked || isRolling || isMoving || diceResult) return;
@@ -69,7 +74,7 @@ export function GameView({
     timer.current = window.setTimeout(() => {
       setDiceResult(result);
       onSetRolling(false);
-    }, motionDelay(300));
+    }, motionDelay(BOARD_TIMING.spin));
   }, [blocked, isRolling, isMoving, diceResult, onSetRolling, mySeat, currentTurn, setDiceToken, setDiceResult]);
 
   const handleRollComplete = useCallback(() => {
@@ -81,48 +86,25 @@ export function GameView({
     if (settledStamp.current === stamp) return;
     settledStamp.current = stamp;
     diagLog('board:resolve', { authority: isAuthority, token: diceToken, result: diceResult, turn: currentTurn });
-    {
-      const landingStep = calculateNewPosition(players[currentTurn].step, diceResult);
-      setIsMoving(true);
+    const from = players[currentTurn].step;
+    const landingStep = calculateNewPosition(from, diceResult);
+    setIsMoving(true);
+    cancelSteps.current = playBoardSteps(from, diceResult, setVisualStep, () => {
+      onMove(diceResult);
+      setVisualStep(null);
+      const tileCheck = onCheckTile(landingStep);
 
-      const moveDelayMs = motionDelay(110);
-      let movedSteps = 0;
-      let currentStep = players[currentTurn].step;
-      let direction: 1 | -1 = currentStep === 48 ? -1 : 1;
+      if (tileCheck === 'win') {
+        onWin(currentTurn);
+      } else if (tileCheck) {
+        onTaskTrigger(tileCheck);
+      } else {
+        onEndTurn();
+      }
 
-      const stepOnce = () => {
-        currentStep += direction;
-        setVisualStep(currentStep);
-        movedSteps += 1;
-
-        if (currentStep === 48) direction = -1;
-        if (currentStep === 0) direction = 1;
-
-        if (movedSteps < diceResult) {
-          timer.current = window.setTimeout(stepOnce, moveDelayMs);
-          return;
-        }
-
-        timer.current = window.setTimeout(() => {
-          onMove(diceResult);
-          setVisualStep(null);
-          const tileCheck = onCheckTile(landingStep);
-
-          if (tileCheck === 'win') {
-            onWin(currentTurn);
-          } else if (tileCheck) {
-            onTaskTrigger(tileCheck);
-          } else {
-            onEndTurn();
-          }
-
-          setDiceResult(null);
-          setIsMoving(false);
-        }, moveDelayMs);
-      };
-
-      timer.current = window.setTimeout(stepOnce, moveDelayMs);
-    }
+      setDiceResult(null);
+      setIsMoving(false);
+    });
   }, [diceResult, diceToken, isAuthority, players, currentTurn, onMove, onCheckTile, onWin, onTaskTrigger, onEndTurn, setDiceResult, setIsMoving]);
 
   const activePlayer = players[currentTurn];

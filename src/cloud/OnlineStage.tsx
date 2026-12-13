@@ -941,6 +941,18 @@ export function OnlineStage(props: OnlineStageProps) {
   const common = { players, themes: onlineThemes, currentTurn, onBack, onEndTurn: endTurn };
   const withThemes = { players, themes: onlineThemes, onBack };
 
+  const cardGate = (
+    <CardGate
+      snap={snap}
+      mySeat={mySeat}
+      players={players}
+      dispatch={dispatch}
+      dismissedCardId={dismissedCardId}
+      onDismiss={setDismissedCardId}
+      peerGone={peerGone}
+    />
+  );
+
   const renderMode = () => {
     switch (mode) {
       case 'board': {
@@ -948,6 +960,7 @@ export function OnlineStage(props: OnlineStageProps) {
         const roll = (data['OnlineBoard.roll'] as BoardRoll | undefined) ?? null;
         return (
           <OnlineBoardView
+            cardGate={cardGate}
             players={players}
             boardMap={boardMap}
             pathCoords={pathCoords}
@@ -1041,15 +1054,7 @@ export function OnlineStage(props: OnlineStageProps) {
           onChoose={onChooseBomb}
           canChoose={!!mineEvent && mySeat === other(mineEvent.seat)}
         />
-        <CardGate
-          snap={snap}
-          mySeat={mySeat}
-          players={players}
-          dispatch={dispatch}
-          dismissedCardId={dismissedCardId}
-          onDismiss={setDismissedCardId}
-          peerGone={peerGone}
-        />
+        {mode !== 'board' && cardGate}
       </div>
     </ModeRuntimeContext.Provider>
   );
